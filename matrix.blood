@@ -1,0 +1,194 @@
+namespace studio
+
+// Every invocation packs one lane of a 16x16 matrix. Pack once per projection
+// instead of expanding a quant group again for each output tile. Accumulators
+// stay FP32. Borealis's float -> bfloat cast truncates, so round here.
+priv fn pack_program(kind: u64) -> str {
+    let source = """
+#version 460
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Input { float a[]; };
+layout(binding=1,std430) readonly buffer Raw { uint8_t bytes[]; };
+layout(binding=2,std430) readonly buffer FloatWeights { float explicit_w[]; };
+layout(binding=3,std430) writeonly buffer Packed { uvec4 dst[]; };
+layout(push_constant) uniform Params { uint M,N,K,na,nb,W,H,C,stride,pad; };
+uint oct(uint i) { return uint(bytes[i]); }
+int signed8(uint i) { return bitfieldExtract(int(oct(i)),0,8); }
+uint word(uint i) { return oct(i)|(oct(i+1u)<<8); }
+float halfAt(uint i) { return unpackHalf2x16(word(i)).x; }
+uint rnd(float v) { uint u=floatBitsToUint(v); return (u+32767u+((u>>16)&1u))>>16; }
+uint pair(float x, float y) { return rnd(x)|(rnd(y)<<16); }
+float weight(uint i) {
+"""
+    source.push(weight_expression(kind))
+    source.push("""
+}
+void main() {
+    uint id=gl_GlobalInvocationID.x;
+    if(id>=na+nb) return;
+    uint lane=id&31u;
+    uint row=(lane&6u)|((lane>>1u)&8u);
+    uint col=(lane&8u)|((lane&1u)<<2u);
+    uvec4 words;
+    if(id<na) {
+        if(C!=0u) {
+            // Convolution: independent pixels, channel order even/odd, so a
+            // border pixel or a 2x nearest neighbor needs no im2col buffer.
+            uint p=id*8u;
+            words=uvec4(pair(a[p],a[p+2]),pair(a[p+4],a[p+6]),
+                        pair(a[p+1],a[p+3]),pair(a[p+5],a[p+7]));
+        } else {
+            uint tiles=K>>4;
+            uint y=(id>>5)/tiles*16u+row;
+            uint x=(id>>5)%tiles*16u+(lane&1u)*8u+((lane>>3)&1u);
+            uint lo=min(y,M-1u)*K+x, hi=min(y+1u,M-1u)*K+x;
+            words=uvec4(pair(a[lo],a[lo+2]),pair(a[lo+4],a[lo+6]),
+                        pair(a[hi],a[hi+2]),pair(a[hi+4],a[hi+6]));
+        }
+    } else {
+        uint tile=(id-na)>>5;
+        uint n=(tile/(K>>4))*16u+col;
+        uint k=(tile%(K>>4))*16u+row;
+        // OIHW on disk, (kernel_y, kernel_x, channel) in reduction order.
+        uint idx=C==0u?k:(k%C)*9u+k/C;
+        uint stepK=C==0u?1u:9u;
+        for(uint j=0u;j<2u;j++) {
+            uint r=n+2u*j;
+            uint p=min(r,N-1u)*K+idx,q=min(r+1u,N-1u)*K+idx;
+            words[j]=pair(weight(p),weight(q));
+            words[j+2u]=pair(weight(p+stepK),weight(q+stepK));
+        }
+    }
+    dst[id]=words;
+}
+""")
+    source
+}
+
+// GGML disk type ids. The host loader validates byte counts and block strides
+// independently; no host-side widening of large weights is needed.
+priv fn weight_expression(kind: u64) -> str {
+    match kind {
+        0 => "uint p=i*4u; return uintBitsToFloat(word(p)|(word(p+2u)<<16));\n"
+        1 => "return halfAt(i*2u);\n"
+        8 => "uint p=i/32u*34u; return halfAt(p)*float(signed8(p+2u+i%32u));\n"
+        10 => """
+    uint p=i/256u*84u,j=i%256u,s=oct(p+j/16u);
+    uint bits=oct(p+16u+j/128u*32u+j%32u);
+    return halfAt(p+80u)*float(s&15u)*float((bits>>((j/32u%4u)*2u))&3u)-halfAt(p+82u)*float(s>>4);
+"""
+        11 => """
+    uint p=i/256u*110u,j=i%256u,g=j/16u;
+    uint low=(oct(p+96u+g%8u)>>(4u*(g/8u)))&15u;
+    uint high=(oct(p+104u+g%4u)>>(2u*(g/4u)))&3u;
+    int scale=int(low|(high<<4))-32;
+    uint bits=oct(p+32u+j/128u*32u+j%32u);
+    int q=int((bits>>((j/32u%4u)*2u))&3u);
+    if((oct(p+j%32u)&(1u<<(j/32u)))==0u) q-=4;
+    return halfAt(p+108u)*float(scale*q);
+"""
+        12 | 13 => {
+            let five = kind == 13
+            let size: u64 = if five { 176 } else { 144 }
+            let base: u64 = if five { 48 } else { 16 }
+            let extra = if five { "q|=((oct(p+16u+j%32u)>>g)&1u)<<4;" } else { "" }
+            """
+    uint p=i/256u*${size}u,j=i%256u,g=j/32u;
+    uint a0=oct(p+4u+g%4u),b0=oct(p+8u+g%4u),mix0=oct(p+12u+g%4u);
+    uint s=g<4u?a0&63u:(mix0&15u)|((a0>>6)<<4);
+    uint m=g<4u?b0&63u:(mix0>>4)|((b0>>6)<<4);
+    uint q=(oct(p+${base}u+j/64u*32u+j%32u)>>(4u*(g&1u)))&15u;
+    $extra
+    return halfAt(p)*float(s*q)-halfAt(p+2u)*float(m);
+"""
+        }
+        14 => """
+    uint p=i/256u*210u,j=i%256u,g=j/32u;
+    uint low=oct(p+j/128u*64u+j%64u)>>(4u*((g>>1)&1u));
+    uint high=oct(p+128u+j/128u*32u+j%32u)>>(2u*(g%4u));
+    int q=int((low&15u)|((high&3u)<<4))-32;
+    return halfAt(p+208u)*float(q*signed8(p+192u+j/16u));
+"""
+        30 => "return uintBitsToFloat(word(i*2u)<<16);\n"
+        _ => "return explicit_w[i];\n"
+    }
+}
+
+priv fn matrix_prelude() -> str {
+    """
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#pragma use_vulkan_memory_model
+#define Left coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define Right coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define Acc coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+#define BF(x) uintBitsToBFloat16EXT(uint16_t(x))
+#define DECODE(frag,w) { [[unroll]] for(int e=0;e<4;++e) { frag[e*2]=BF(w[e]); frag[e*2+1]=BF(w[e]>>16); } }
+uint laneRow(uint l) { return (l&6u)|((l>>1u)&8u); }
+uint laneCol(uint l) { return (l&8u)|((l&1u)<<2u); }
+"""
+}
+
+priv fn multiply_program(conv: bool) -> str {
+    let source = matrix_prelude()
+    if conv { source.push("\n#define CONV\n") }
+    source.push("""
+
+layout(local_size_x=128) in;
+layout(binding=1,std430) readonly buffer Operands { uvec4 src[]; };
+layout(binding=3,std430) writeonly buffer Result { vec4 y[]; };
+layout(push_constant) uniform Params { uint M,N,K,na,nb,W,H,C,stride,pad; };
+#ifdef CONV
+uvec2 pixel(uint index, uint tap, uint ch) {
+    uint outW=stride==0u?W*2u:W/stride;
+    uint x=index%outW*max(1u,stride)+tap%3u-pad;
+    uint y=index/outW*max(1u,stride)+tap/3u-pad;
+    if(stride==0u) { x>>=1; y>>=1; }
+    if(x>=W || y>=H) return uvec2(0u);
+    uvec4 v=src[(y*W+x)*(C>>3)+ch];
+    return (gl_SubgroupInvocationID&8u)==0u?v.xy:v.zw;
+}
+#endif
+void main() {
+    uint s=gl_SubgroupID,l=gl_SubgroupInvocationID;
+    uint m=gl_WorkGroupID.y*64u+(s>>1)*32u;
+    uint n=gl_WorkGroupID.x*64u+(s&1u)*32u;
+    if(m>=M || n>=N) return;
+    uint r=m+laneRow(l),c=n+laneCol(l);
+    uint pitch=K*2u;
+    uint pa=(m>>4)*pitch+l,pb=na+(n>>4)*pitch+l;
+    uint da=m+16u<M?pitch:0u,db=n+16u<N?pitch:0u;
+    Acc a00=Acc(0.),a01=Acc(0.),a10=Acc(0.),a11=Acc(0.);
+    for(uint p=0u;p<pitch;p+=32u) {
+        uvec4 b0=src[pb+p],b1=src[pb+p+db];
+#ifdef CONV
+        uint tap=(p>>1)/C,ch=((p>>1)%C)/8u+(l&1u);
+        uvec4 x0=uvec4(pixel(r,tap,ch),pixel(r+1u,tap,ch));
+        uvec4 x1=uvec4(pixel(r+16u,tap,ch),pixel(r+17u,tap,ch));
+#else
+        uvec4 x0=src[pa+p],x1=src[pa+p+da];
+#endif
+        Left A0,A1; Right B0,B1;
+        DECODE(A0,x0) DECODE(A1,x1) DECODE(B0,b0) DECODE(B1,b1)
+        a00=coopMatMulAdd(A0,B0,a00); a01=coopMatMulAdd(A0,B1,a01);
+        a10=coopMatMulAdd(A1,B0,a10); a11=coopMatMulAdd(A1,B1,a11);
+    }
+    [[unroll]] for(int j=0;j<2;j++) {
+        uint u=r+uint(j), ix=(u*N+c)>>2, iy=ix+4u*N;
+        int e=4*j;
+        if(u<M && c<N) y[ix]=vec4(a00[e],a00[e+1],a00[e+2],a00[e+3]);
+        if(u<M && c+16u<N) y[ix+4]=vec4(a01[e],a01[e+1],a01[e+2],a01[e+3]);
+        if(u+16u<M && c<N) y[iy]=vec4(a10[e],a10[e+1],a10[e+2],a10[e+3]);
+        if(u+16u<M && c+16u<N) y[iy+4]=vec4(a11[e],a11[e+1],a11[e+2],a11[e+3]);
+    }
+}
+""")
+    source
+}

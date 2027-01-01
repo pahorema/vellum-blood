@@ -1,0 +1,141 @@
+namespace studio
+
+pub fn add_bias(mut x: [f32], bias: [f32]) {
+    let j: u64 = 0
+    for v in mut x {
+        v += bias[j]
+        j += 1
+        if j == bias.len() { j = 0 }
+    }
+}
+
+pub fn rms_norm(mut x: [f32], weight: [f32], eps: f32, offset: f32) {
+    let k = weight.len()
+    let begin: u64 = 0
+    while begin < x.len() {
+        let s0 = std.simd.f32x4.splat(0.0)
+        let s1 = s0
+        let j: u64 = 0
+        while j + 8 <= k {
+            let a = std.simd.f32x4.load_slice(x, begin + j)
+            let b = std.simd.f32x4.load_slice(x, begin + j + 4)
+            s0 = std.simd.f32x4.fma(a, a, s0)
+            s1 = std.simd.f32x4.fma(b, b, s1)
+            j += 8
+        }
+        let sum = std.simd.f32x4.reduce_add(std.simd.f32x4.add(s0, s1))
+        for i in j..k {
+            let v = x[begin + i]
+            sum += v * v
+        }
+        let inv: f32 = 1.0 / std.f32.sqrt(sum / k.to_f32() + eps)
+        let scale = std.simd.f32x4.splat(inv)
+        let shift = std.simd.f32x4.splat(offset)
+        let i: u64 = 0
+        while i < j {
+            let v = std.simd.f32x4.load_slice(x, begin + i)
+            let g = std.simd.f32x4.add(std.simd.f32x4.load_slice(weight, i), shift)
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.mul(v, scale), g), mut x, begin + i)
+            i += 4
+        }
+        for t in j..k { x[begin + t] *= inv * (weight[t] + offset) }
+        begin += k
+    }
+}
+
+pub fn silu_mul(mut gate: [f32], up: [f32]) {
+    for i in 0..gate.len() {
+        let g = gate[i]
+        gate[i] = g * up[i] / (1.0 + std.f32.exp(-g))
+    }
+}
+
+@derive(Copy)
+priv struct Matrix {
+    m: u64
+    n: u64
+    k: u64
+    kind: u64
+    width: u64 = 0
+    height: u64 = 0
+    channels: u64 = 0
+    stride: u64 = 1
+    pad: u64 = 0
+}
+
+priv fn blocks(n: u64, size: u64) -> u64 { (n + size - 1) / size }
+
+priv fn submit_matrix(mut gpu: Gpu, spec: Matrix, a: [f32], b: [u8], c: [f32], mut dst: [f32])
+    needs { Vk, std.Unsafe } fails { Fault } {
+    let conv = spec.channels > 0
+    let na = if conv { a.len() / 8 } else { blocks(spec.m, 16) * spec.k * 2 }
+    let nb = blocks(spec.n, 16) * spec.k * 2
+    let params: [u32; 10] = [spec.m.to_u32(), spec.n.to_u32(), spec.k.to_u32(), na.to_u32(), nb.to_u32(), spec.width.to_u32(), spec.height.to_u32(), spec.channels.to_u32(), spec.stride.to_u32(), spec.pad.to_u32()]
+    let key = if conv { "conv3" } else { "gemm" }
+    gpu.packed(key, multiply_program(conv), a, b, c, mut dst, params,
+        blocks(spec.n, 64), blocks(spec.m, 64), 1,
+        "pack-${spec.kind}", pack_program(spec.kind), (na + nb) * 16, blocks(na + nb, 128))?
+}
+
+// Keep a dispatch below the watchdog and limit temporary storage even for
+// 10-reference sequences. Split M only, so no change in summation order.
+priv fn project(mut gpu: Gpu, a: [f32], b: [u8], c: [f32], k: u64, n: u64, kind: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe } fails { Fault } {
+    if n == 0 || k == 0 || k % 16 != 0 || n % 4 != 0 || a.len() % k != 0 || n > 536870908 / k {
+        fail .Model("Invalid projection shape: ${a.len()} values, weight [$n, $k]")
+    }
+    let m = a.len() / k
+    let out = Vec.filled<f32>(m * n, 0.0)
+    let rows = std.num.max<u64>(64, std.num.min<u64>(100663296 / std.num.max(n, k), 400000000000 / (n * k)) / 64 * 64)
+    let at: u64 = 0
+    while at < m {
+        let end = std.num.min(m, at + rows)
+        let spec = Matrix { m: end - at, n, k, kind }
+        submit_matrix(mut gpu, spec, a[at * k..end * k], b, c, mut out.slice_mut(at * n, end * n))?
+        at = end
+    }
+    out
+}
+
+pub fn matmul(mut gpu: Gpu, x: [f32], weight: [f32], k: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    if k == 0 || weight.len() % k != 0 { fail .Invalid("Matrix width mismatch") }
+    project(mut gpu, x, [], weight, k, weight.len() / k, 255)?
+}
+
+priv fn inner_size(shape: [u64]) -> u64 {
+    let k: u64 = 1
+    for i in 1..shape.len() { k *= shape[i] }
+    k
+}
+
+pub fn linear_rows(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64, start: u64, count: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let shape = w.shape(name)?
+    if shape.len() < 2 || inner_size(shape) != k || start > shape[0] || count > shape[0] - start {
+        fail .Model("$name does not match the requested $count × $k projection")
+    }
+    let raw = w.raw(name)?
+    let row_bytes = raw.len() / shape[0]
+    project(mut gpu, x, raw[start * row_bytes..(start + count) * row_bytes], [], k, count, w.kind(name)?)?
+}
+
+pub fn linear_map(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let shape = w.shape(name)?
+    if shape.len() < 2 || inner_size(shape) != k { fail .Model("$name: expected inner dimension $k") }
+    project(mut gpu, x, w.raw(name)?, [], k, shape[0], w.kind(name)?)?
+}
+
+pub fn convolution(mut gpu: Gpu, w: Weights, name: str, x: [f32], width: u64, height: u64, channels: u64, stride: u64, pad: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let shape = w.shape(name)?
+    if shape.len() < 2 || channels == 0 || channels % 16 != 0 || shape[0] % 4 != 0 || inner_size(shape) != channels * 9 || x.len() != width * height * channels {
+        fail .Model("$name: incompatible 3×3 convolution ($channels input channels)")
+    }
+    let m = if stride == 0 { width * height * 4 } else { (width / stride) * (height / stride) }
+    let spec = Matrix { m, n: shape[0], k: channels * 9, kind: w.kind(name)?, width, height, channels, stride, pad }
+    let out = Vec.filled<f32>(m * spec.n, 0.0)
+    submit_matrix(mut gpu, spec, x, w.raw(name)?, [], mut out)?
+    out
+}
