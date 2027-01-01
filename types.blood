@@ -11,6 +11,8 @@ pub enum Fault {
 @derive(std.Json)
 pub struct Job {
     prompt: str = ""
+    more_prompts: Vec<str> = []
+    adapters: Vec<AdapterSpec> = []
     negative: str = ""
     turbo: bool = true
     model: str = "weights/Qwen-Image-2.1-Turbo"

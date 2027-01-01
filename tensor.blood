@@ -134,7 +134,9 @@ pub fn linear_rows(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64, start:
     }
     let raw = w.raw(name)?
     let row_bytes = raw.len() / shape[0]
-    project(mut gpu, x, raw[start * row_bytes..(start + count) * row_bytes], [], k, count, w.kind(name)?)?
+    let out = project(mut gpu, x, raw[start * row_bytes..(start + count) * row_bytes], [], k, count, w.kind(name)?)?
+    apply_adapters(mut gpu, w, name, x, k, start, count, mut out)?
+    out
 }
 
 pub fn linear_map(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64) -> Vec<f32>
@@ -142,7 +144,9 @@ pub fn linear_map(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64) -> Vec<
     check_cancel(mut gpu)?
     let shape = w.shape(name)?
     if shape.len() < 2 || inner_size(shape) != k { fail .Model("$name: expected inner dimension $k") }
-    project(mut gpu, x, w.raw(name)?, [], k, shape[0], w.kind(name)?)?
+    let out = project(mut gpu, x, w.raw(name)?, [], k, shape[0], w.kind(name)?)?
+    apply_adapters(mut gpu, w, name, x, k, 0, shape[0], mut out)?
+    out
 }
 
 pub fn convolution(mut gpu: Gpu, w: Weights, name: str, x: [f32], width: u64, height: u64, channels: u64, stride: u64, pad: u64) -> Vec<f32>

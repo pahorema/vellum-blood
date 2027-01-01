@@ -14,6 +14,7 @@ priv struct WeightTensor {
 pub linear struct Weights {
     priv maps: Vec<std.ReadMap>
     priv tensors: Map<str, WeightTensor>
+    priv adapters: Map<str, Vec<LowRank>> = Map.new()
 }
 
 priv fn weights_unmap(move file: std.ReadMap) {

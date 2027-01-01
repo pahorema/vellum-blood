@@ -1,0 +1,117 @@
+namespace studio
+
+@derive(std.Json)
+pub struct AdapterSpec {
+    path: str
+    scale: f64 = 1.0
+}
+
+priv struct LowRank {
+    rank: u64
+    a: Vec<f32>
+    b: Vec<f32>
+    scale: f32
+}
+
+// A and B remain separate from the checkpoint. In particular a GGUF is
+// never materialized or requantized just to change an adapter strength.
+priv fn adapter_target(base: Weights, stem: str) -> str fails { Fault } {
+    let prefix = "lora_unet_"
+    if stem.starts_with(prefix) {
+        let flat = "${stem[prefix.len()..]}_weight"
+        for name in base.tensors.keys_view() {
+            if name.replace(".", "_") == flat { return name.clone() }
+        }
+    }
+    let prefixes: [str; 5] = ["base_model.model.", "transformer.", "model.diffusion_model.", "diffusion_model.", ""]
+    let key = stem.clone()
+    for p in prefixes {
+        if key.starts_with(p) {
+            key = key[p.len()..].clone()
+            if base.has("$key.weight") { return "$key.weight" }
+        }
+    }
+    fail .Model("Adapter layer does not belong to this transformer: $stem")
+}
+
+priv fn adapter_metadata(raw: [u8]) -> Option<f64> fails { std.json.Bad } {
+    let header = std.json.Cursor.new(raw)
+    let .Some(meta) = header.opt_field("__metadata__")? else { return .None }
+    let .Some(config) = meta.opt_str("lora_adapter_metadata")? else { return .None }
+    let doc = std.json.Cursor.new(config)
+    if doc.opt_f64("transformer.lora_alpha")? is .Some(value) { return .Some(value) }
+    doc.opt_f64("lora_alpha")?
+}
+
+priv fn adapter_alpha(file: Weights) -> Option<f64> fails { Fault } {
+    let bytes = file.maps.view_linear()[0].view_of()
+    let n = std.bytes.load_u64_le(bytes, 0)
+    adapter_metadata(bytes[8..8 + n]) catch { std.json.Bad { .. } => fail .Model("Malformed adapter metadata") }
+}
+
+priv fn adapter_layer(mut base: Weights, file: Weights, name: str, suffix: str, partner: str, strength: f64, alpha: Option<f64>) fails { Fault } {
+    let stem = name[..name.len() - suffix.len()]
+    let target = adapter_target(base, stem)?
+    let b_name = "$stem$partner"
+    let left = file.shape(name)?
+    let right = file.shape(b_name)?
+    let shape = base.shape(target)?
+    if left.len() != 2 || right.len() != 2 || shape.len() != 2 || left[1] != shape[1] || right[0] != shape[0] || left[0] != right[1] || left[0] == 0 {
+        fail .Model("LoRA shape mismatch at $stem")
+    }
+    let rank = left[0]
+    let padded = blocks(rank, 16) * 16
+    let scale = strength
+    if file.has("$stem.alpha") {
+        let value = file.load("$stem.alpha")?
+        if value.len() != 1 { fail .Model("Invalid alpha for $stem") }
+        scale *= value[0].to_f64() / rank.to_f64()
+    } else if alpha is .Some(factor) { scale *= factor / rank.to_f64() }
+    if !scale.is_finite() || scale.abs() > std.f32.MAX.to_f64() { fail .Invalid("Invalid LoRA strength for $stem") }
+    let a = file.load(name)?
+    let b = file.load(b_name)?
+    if padded != rank {
+        for _ in 0..(padded - rank) * left[1] { a.push(0.0) }
+        let aligned = Vec.filled<f32>(padded * shape[0], 0.0)
+        for i in 0..shape[0] { aligned.items.copy_from_slice(i * padded, b, i * rank, rank) }
+        b = move aligned
+    }
+    base.adapters.push_entry(move target, LowRank { rank: padded, a, b, scale: scale.to_f32() })
+}
+
+priv fn attach(mut base: Weights, spec: AdapterSpec) needs { std.sys.Fs } fails { Fault } {
+    if !spec.path.ends_with(".safetensors") { fail .Invalid("Choose a LoRA .safetensors file") }
+    let file = Weights.open(spec.path)?
+    defer Weights.close(move file)
+    let alpha = adapter_alpha(file)?
+    let loaded: u64 = 0
+    let pairs: [(str, str); 3] = [(".lora_A.weight", ".lora_B.weight"), (".lora_A.default.weight", ".lora_B.default.weight"), (".lora_down.weight", ".lora_up.weight")]
+    for name in file.tensors.keys_view() {
+        if name.ends_with(".alpha") || name.contains("dora_scale") { continue }
+        for pair in pairs {
+            if name.ends_with(pair.0) {
+                adapter_layer(mut base, file, name, pair.0, pair.1, spec.scale, alpha)?
+                loaded += 1
+                break
+            }
+            if name.ends_with(pair.1) {
+                let start = name[..name.len() - pair.1.len()]
+                if !file.has("$start${pair.0}") { fail .Model("Unpaired LoRA tensor $name") }
+                break
+            }
+        } else { fail .Model("Unrecognized LoRA tensor $name") }
+    }
+    if loaded == 0 { fail .Model("No transformer adapters found in ${spec.path}") }
+}
+
+priv fn apply_adapters(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64, start: u64, n: u64, mut output: [f32])
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let .Some(layers) = w.adapters.get_view(name) else { return }
+    for layer in layers {
+        if layer.scale == 0.0 { continue }
+        let mid = matmul(mut gpu, x, layer.a, k)?
+        let weights = layer.b.view_of()[start * layer.rank..(start + n) * layer.rank]
+        let delta = matmul(mut gpu, mid, weights, layer.rank)?
+        for i in 0..output.len() { output[i] += layer.scale * delta[i] }
+    }
+}
