@@ -69,11 +69,14 @@ build/vellum --template > request.json
 build/vellum --render request.json
 build/vellum --inspect weights/Qwen-Image-2.1-Turbo/transformer
 build/vellum --bench
+build/vellum --bench-dit weights/Qwen-Image-2.1-Turbo-GGUF/qwen-image-2.1-turbo-Q4_K_M.gguf
 make check
 make test
-# With both official processor/tokenizer.json files installed:
-blood test --engine native src/tokenizer/tokenizer_tests.blood --tag models
+# With both official processor/tokenizer.json files and Turbo Q4_K_M installed:
+blood test --engine native src/tokenizer/tokenizer_tests.blood src/gpu/resident_tests.blood --tag models
 ```
+
+`--bench-dit` measures one full-width 2K denoiser block with local weights, a synthetic 58-token prefix and 16,384 image tokens. It reports the median of three warm runs, including weight transfers, kernel execution and queue waits. Use it to compare hardware or kernel changes without waiting for all 256 blocks. It does not time the text encoder, VAE or a complete image.
 
 Optional Safetensors inputs/exports: `latents` is packed `[1, height/16 * width/16, 64]`, `prompt_embeds` is `[1, tokens, 4096]` **before** the language model's final RMSNorm, and `image_pad_mask` marks reference slots before expansion. Optional `prompt_embeds_mask` removes padding. Exports use FP32 and separate positive and negative files. Initial latents replace the seeded noise; exported latents are **denoised**. The first image uses the chosen output path; subsequent files append `-2`, `-3`, etc. Keep the same checkpoint, precision, dimensions, references, cache policy and schedule when comparing seeds.
 

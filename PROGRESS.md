@@ -38,6 +38,25 @@ Visual runs used Q4_K_M for both variants with shared official Turbo encoder and
 
 ### Performance and memory
 
+#### M5 Pro optimization pass
+
+`build/vellum --bench-dit weights/Qwen-Image-2.1-Turbo-GGUF/qwen-image-2.1-turbo-Q4_K_M.gguf` measured 534.89 ms per full 16,442-token block (534.22–536.74 ms), or 21.66 effective TFLOP/s counting the dense products and the two attention products. This includes weight uploads and fences on a warm device. It is not a whole-image estimate.
+
+| Isolated operation | Before | After |
+| --- | ---: | ---: |
+| 1,024 queries × 16,442 keys, 32 heads of 128, GPU kernel | 28.40 ms | 13.41 ms |
+| Prepacked GEMM M=N=K=4,096 | 7.82 ms | 5.50 ms |
+| Prepacked gated branch M=4,096, N=12,288, K=4,096 | 22.72 ms | 16.21 ms |
+| Prepacked contraction M=N=4,096, K=12,288 | 29.89 ms | 17.21 ms |
+| Three decoder residual blocks, 512×160, 288→144 channels | 38.64 ms | 19.91 ms |
+
+- Keep the FP32 residual and intermediate projections in Vulkan buffers across all 32 blocks. Reuse BF16 fragments between projections and transfer only the prefix when necessary. Sequences above 24,576 joint tokens and runs with LoRA use the strip-based implementation for memory bounds and access to unmodified activations.
+- The dense kernel computes 32×64 panels per subgroup. The long attention kernel shares K/V tiles across four subgroups and exchanges the probability fragments through registers without changing the order of the online softmax.
+- Preserve ARM's rounding order through GPU normalization, rotation and the BF16 conversion. Native regression tests cover reciprocal rounding boundaries, ragged prefix tiles, real mixed-quant prefill and cache replay. In two-step 128², 320² and 224×128 reference-edit comparisons against the previous release, both PNG and latent files were byte-identical.
+- Vulkan validation was enabled for 51 affected release tests. The optimized desktop executable passed Blood check, lint, build and desktop entry validation.
+
+#### Earlier measurements
+
 - On the M5 Pro, a 576×576 real VAE case went from 338 to 306 ms for encoding and 945 to 719 ms for decoding after packing norm and SiLU into the convolution inputs. The measured high-water process RSS fell from 2294 to 2180 MiB. The fused and unfused outputs matched.
 - `build/vellum --bench` measures upload, preprocessing, compute, fences and readback after one warm-up, then reports the median of five iterations. One release run measured 1227 µs for 512×2048×2048 GEMM, 1346 µs for 1024×8×128 attention and 1171 µs for 128²×144 3×3 convolution. Clocks, other GPU workloads and memory pressure materially affect these numbers.
 - The 704×448 eight-step two-reference run (384 reference level) took 29.47 s: 6.33 s prompt/vision conditioning, 0.48 s reference encoding, 4.68 s first step, about 2.47 s per later step, 0.65 s decoding and PNG. Cold-cache or memory-constrained runs can take substantially longer.
