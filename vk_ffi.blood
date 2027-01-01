@@ -1,0 +1,268 @@
+namespace studio
+
+// Vulkan's LP64 ABI: handles, pointers, size_t and VkDeviceSize are 64 bits;
+// VkBool32, masks, enums and counts are 32 bits. All Vulkan allocations use
+// the default allocator. Only the extension entry point requires a proc lookup.
+pub extern service Vk {
+    fn instance(info: VkInstanceInfo, allocator: u64, mut instance: u64) -> i32 = "vkCreateInstance"
+    fn destroy_instance(instance: u64, allocator: u64) = "vkDestroyInstance"
+    fn instance_proc(instance: u64, name: std.ffi.CStr) -> u64 = "vkGetInstanceProcAddr"
+    fn devices(instance: u64, mut count: u32, devices: u64) -> i32 = "vkEnumeratePhysicalDevices"
+    fn extensions(physical: u64, layer_name: u64, mut count: u32, properties: u64) -> i32 = "vkEnumerateDeviceExtensionProperties"
+    fn properties(physical: u64, properties: u64) = "vkGetPhysicalDeviceProperties2"
+    fn features(physical: u64, features: u64) = "vkGetPhysicalDeviceFeatures2"
+    fn families(physical: u64, mut count: u32, families: u64) = "vkGetPhysicalDeviceQueueFamilyProperties"
+    fn memory_types(physical: u64, properties: u64) = "vkGetPhysicalDeviceMemoryProperties"
+    @indirect fn matrix_shapes(fp: u64, physical: u64, mut count: u32, shapes: u64) -> i32
+    fn device(physical: u64, info: VkDeviceInfo, allocator: u64, mut device: u64) -> i32 = "vkCreateDevice"
+    fn destroy_device(device: u64, allocator: u64) = "vkDestroyDevice"
+    fn device_queue(device: u64, family: u32, index: u32, mut queue: u64) = "vkGetDeviceQueue"
+    fn wait_idle(device: u64) -> i32 = "vkDeviceWaitIdle"
+
+    fn set_layout(device: u64, info: VkSetLayoutInfo, allocator: u64, mut layout: u64) -> i32 = "vkCreateDescriptorSetLayout"
+    fn destroy_set_layout(device: u64, layout: u64, allocator: u64) = "vkDestroyDescriptorSetLayout"
+    fn descriptor_pool(device: u64, info: VkDescriptorPoolInfo, allocator: u64, mut pool: u64) -> i32 = "vkCreateDescriptorPool"
+    fn destroy_descriptor_pool(device: u64, pool: u64, allocator: u64) = "vkDestroyDescriptorPool"
+    fn descriptor_set(device: u64, info: VkDescriptorSetInfo, mut set: u64) -> i32 = "vkAllocateDescriptorSets"
+    fn update_set(device: u64, count: u32, writes: VkDescriptorWrite, copies: u32, copy_info: u64) = "vkUpdateDescriptorSets"
+    fn pipeline_layout(device: u64, info: VkLayoutInfo, allocator: u64, mut layout: u64) -> i32 = "vkCreatePipelineLayout"
+    fn destroy_pipeline_layout(device: u64, layout: u64, allocator: u64) = "vkDestroyPipelineLayout"
+    fn shader_module(device: u64, info: VkModuleInfo, allocator: u64, mut shader: u64) -> i32 = "vkCreateShaderModule"
+    fn destroy_shader_module(device: u64, shader: u64, allocator: u64) = "vkDestroyShaderModule"
+    fn pipeline(device: u64, cache: u64, count: u32, info: VkComputeInfo, allocator: u64, mut pipeline: u64) -> i32 = "vkCreateComputePipelines"
+    fn destroy_pipeline(device: u64, pipeline: u64, allocator: u64) = "vkDestroyPipeline"
+
+    fn buffer(device: u64, info: VkBufferInfo, allocator: u64, mut buffer: u64) -> i32 = "vkCreateBuffer"
+    fn destroy_buffer(device: u64, buffer: u64, allocator: u64) = "vkDestroyBuffer"
+    fn requirements(device: u64, buffer: u64, mut requirements: VkRequirements) = "vkGetBufferMemoryRequirements"
+    fn allocate(device: u64, info: VkAllocateInfo, allocator: u64, mut memory: u64) -> i32 = "vkAllocateMemory"
+    fn free(device: u64, memory: u64, allocator: u64) = "vkFreeMemory"
+    fn bind(device: u64, buffer: u64, memory: u64, offset: u64) -> i32 = "vkBindBufferMemory"
+    fn map(device: u64, memory: u64, offset: u64, size: u64, flags: u32, mut address: u64) -> i32 = "vkMapMemory"
+    fn unmap(device: u64, memory: u64) = "vkUnmapMemory"
+
+    fn command_pool(device: u64, info: VkCommandPoolInfo, allocator: u64, mut pool: u64) -> i32 = "vkCreateCommandPool"
+    fn destroy_command_pool(device: u64, pool: u64, allocator: u64) = "vkDestroyCommandPool"
+    fn command_buffer(device: u64, info: VkCommandBufferInfo, mut cmd: u64) -> i32 = "vkAllocateCommandBuffers"
+    fn begin(cmd: u64, info: VkBeginInfo) -> i32 = "vkBeginCommandBuffer"
+    fn bind_pipeline(cmd: u64, point: u32, pipeline: u64) = "vkCmdBindPipeline"
+    fn bind_set(cmd: u64, point: u32, layout: u64, first: u32, count: u32, sets: u64, offsets: u32, values: u64) = "vkCmdBindDescriptorSets"
+    fn push(cmd: u64, layout: u64, stage: u32, offset: u32, size: u32, @ptr values: [u32]) = "vkCmdPushConstants"
+    fn dispatch(cmd: u64, x: u32, y: u32, z: u32) = "vkCmdDispatch"
+    fn barrier(cmd: u64, src: u32, dst: u32, flags: u32, count: u32, memory: VkMemoryBarrier, buffers: u32, buffer_info: u64, images: u32, image_info: u64) = "vkCmdPipelineBarrier"
+    fn end(cmd: u64) -> i32 = "vkEndCommandBuffer"
+    fn fence(device: u64, info: VkFenceInfo, allocator: u64, mut fence: u64) -> i32 = "vkCreateFence"
+    fn destroy_fence(device: u64, fence: u64, allocator: u64) = "vkDestroyFence"
+    fn reset_fences(device: u64, count: u32, fences: u64) -> i32 = "vkResetFences"
+    fn submit(queue: u64, count: u32, info: VkSubmitInfo, fence: u64) -> i32 = "vkQueueSubmit"
+    fn wait(device: u64, count: u32, fences: u64, all: u32, timeout: u64) -> i32 = "vkWaitForFences"
+
+    fn compiler() -> u64 = "shaderc_compiler_initialize"
+    fn destroy_compiler(compiler: u64) = "shaderc_compiler_release"
+    fn options() -> u64 = "shaderc_compile_options_initialize"
+    fn destroy_options(options: u64) = "shaderc_compile_options_release"
+    fn target(options: u64, env: u32, version: u32) = "shaderc_compile_options_set_target_env"
+    fn optimize(options: u64, level: u32) = "shaderc_compile_options_set_optimization_level"
+    fn compile(compiler: u64, source: [u8], kind: u32, name: std.ffi.CStr, entry: std.ffi.CStr, options: u64) -> u64 = "shaderc_compile_into_spv"
+    fn status(result: u64) -> u32 = "shaderc_result_get_compilation_status"
+    fn message(result: u64) -> std.ffi.CStr = "shaderc_result_get_error_message"
+    fn spirv_size(result: u64) -> u64 = "shaderc_result_get_length"
+    fn spirv(result: u64) -> u64 = "shaderc_result_get_bytes"
+    fn release(result: u64) = "shaderc_result_release"
+
+    fn header(@ptr mut dst: [u64], @ptr src: [u64], bytes: u64) -> u64 = "memcpy"
+    fn upload(dst: u64, src: [u8]) -> u64 = "memcpy"
+    fn upload_floats(dst: u64, @ptr src: [f32], bytes: u64) -> u64 = "memcpy"
+    fn download(@ptr mut dst: [f32], src: u64, bytes: u64) -> u64 = "memcpy"
+}
+
+priv const VK_COMPUTE: u32 = 0x20
+priv const VK_STORAGE: u32 = 7
+priv const VK_VERSION: u32 = 0x00403000
+
+@repr(C)
+priv struct VkInstanceInfo {
+    kind: u32 = 1
+    next: u64 = 0
+    flags: u32 = 0
+    application: u64
+    layer_count: u32 = 0
+    layers: u64 = 0
+    extension_count: u32 = 0
+    extensions: u64 = 0
+}
+
+@repr(C)
+priv struct VkDeviceInfo {
+    kind: u32 = 3
+    next: u64
+    flags: u32 = 0
+    queue_count: u32 = 1
+    queues: u64
+    layer_count: u32 = 0
+    layers: u64 = 0
+    extension_count: u32 = 2
+    extensions: u64
+    features: u64 = 0
+}
+
+@repr(C)
+priv struct VkSetLayoutInfo {
+    kind: u32 = 32
+    next: u64 = 0
+    flags: u32 = 0
+    count: u32 = 4
+    bindings: u64
+}
+
+@repr(C)
+priv struct VkDescriptorPoolInfo {
+    kind: u32 = 33
+    next: u64 = 0
+    flags: u32 = 0
+    sets: u32 = 2
+    count: u32 = 1
+    sizes: u64
+}
+
+@repr(C)
+priv struct VkDescriptorSetInfo {
+    kind: u32 = 34
+    next: u64 = 0
+    pool: u64
+    count: u32 = 1
+    layouts: u64
+}
+
+@repr(C)
+priv struct VkDescriptorWrite {
+    kind: u32 = 35
+    next: u64 = 0
+    set: u64
+    binding: u32 = 0
+    element: u32 = 0
+    count: u32 = 4
+    descriptor: u32 = VK_STORAGE
+    images: u64 = 0
+    buffers: u64
+    views: u64 = 0
+}
+
+@repr(C)
+priv struct VkLayoutInfo {
+    kind: u32 = 30
+    next: u64 = 0
+    flags: u32 = 0
+    count: u32 = 1
+    layouts: u64
+    push_count: u32 = 1
+    ranges: u64
+}
+
+@repr(C)
+priv struct VkModuleInfo {
+    kind: u32 = 16
+    next: u64 = 0
+    flags: u32 = 0
+    size: u64
+    code: u64
+}
+
+@repr(C)
+priv struct VkComputeInfo {
+    kind: u32 = 29
+    next: u64 = 0
+    flags: u32 = 0
+    // Embedded VkPipelineShaderStageCreateInfo starts on an 8-byte boundary.
+    padding: u32 = 0
+    stage_kind: u32 = 18
+    stage_next: u64 = 0
+    stage_flags: u32 = 0
+    stage: u32 = VK_COMPUTE
+    module: u64
+    name: u64
+    specialization: u64 = 0
+    layout: u64
+    base: u64 = 0
+    index: i32 = -1
+}
+
+@repr(C)
+priv struct VkBufferInfo {
+    kind: u32 = 12
+    next: u64 = 0
+    flags: u32 = 0
+    size: u64
+    usage: u32 = 0x20
+    sharing: u32 = 0
+    family_count: u32 = 0
+    families: u64 = 0
+}
+
+@repr(C)
+priv struct VkRequirements {
+    size: u64 = 0
+    alignment: u64 = 0
+    types: u32 = 0
+}
+
+@repr(C)
+priv struct VkAllocateInfo {
+    kind: u32 = 5
+    next: u64 = 0
+    size: u64
+    memory_type: u32
+}
+
+@repr(C)
+priv struct VkCommandPoolInfo {
+    kind: u32 = 39
+    next: u64 = 0
+    flags: u32 = 2
+    family: u32
+}
+
+@repr(C)
+priv struct VkCommandBufferInfo {
+    kind: u32 = 40
+    next: u64 = 0
+    pool: u64
+    level: u32 = 0
+    count: u32 = 1
+}
+
+@repr(C)
+priv struct VkBeginInfo {
+    kind: u32 = 42
+    next: u64 = 0
+    flags: u32 = 1
+    inheritance: u64 = 0
+}
+
+@repr(C)
+priv struct VkMemoryBarrier {
+    kind: u32 = 46
+    next: u64 = 0
+    src: u32 = 0x40
+    dst: u32
+}
+
+@repr(C)
+priv struct VkFenceInfo {
+    kind: u32 = 8
+    next: u64 = 0
+    flags: u32 = 0
+}
+
+@repr(C)
+priv struct VkSubmitInfo {
+    kind: u32 = 4
+    next: u64 = 0
+    wait_count: u32 = 0
+    waits: u64 = 0
+    wait_stages: u64 = 0
+    count: u32 = 1
+    commands: u64
+    signal_count: u32 = 0
+    signals: u64 = 0
+}

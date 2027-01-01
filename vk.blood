@@ -1,0 +1,255 @@
+namespace studio
+
+@derive(Copy)
+priv struct VkGrid {
+    x: u64 = 1
+    y: u64 = 1
+    z: u64 = 1
+}
+
+@derive(Copy)
+priv struct VkSlot {
+    buffer: u64 = 0
+    memory: u64 = 0
+    address: u64 = 0
+    capacity: u64 = 0
+    range: u64 = 0
+}
+
+// A single owner submits and waits before reusing descriptors or mapped RAM.
+// Keep a fixed number of buffers, not a bucket for every tensor shape.
+pub struct Gpu {
+    priv scratch: VkBlock
+    priv instance: u64 = 0
+    priv device: u64 = 0
+    priv queue: u64 = 0
+    priv coherent: u32 = 0
+    priv cached: u32 = 0
+    priv grid: VkGrid = VkGrid {}
+    priv limit: u64 = 0
+    priv set_layout: u64 = 0
+    priv layout: u64 = 0
+    priv descriptor_pool: u64 = 0
+    priv set: u64 = 0
+    priv prepare_set: u64 = 0
+    priv command_pool: u64 = 0
+    priv command: u64 = 0
+    priv fence: u64 = 0
+    priv compiler: u64 = 0
+    priv options: u64 = 0
+    priv pipelines: Map<str, u64> = Map.new()
+    priv a: VkSlot = VkSlot {}
+    priv b: VkSlot = VkSlot {}
+    priv c: VkSlot = VkSlot {}
+    priv output: VkSlot = VkSlot {}
+    priv packed: VkSlot = VkSlot {}
+    priv lost: bool = false
+}
+
+pub fn Gpu.open() -> Gpu needs { Vk, std.Unsafe } fails { Fault } {
+    let g = Gpu { scratch: vk_block(896, 0) }
+    vk_start(mut g) catch { error => {
+        Gpu.close(move g)
+        fail error
+    } }
+    move g
+}
+
+priv fn vk_free_slot(device: u64, slot: VkSlot) needs { Vk } {
+    if slot.address != 0 { Vk.unmap(device, slot.memory) }
+    if slot.buffer != 0 { Vk.destroy_buffer(device, slot.buffer, 0) }
+    if slot.memory != 0 { Vk.free(device, slot.memory, 0) }
+}
+
+pub fn Gpu.close(move g: Gpu) needs { Vk } {
+    if g.options != 0 { Vk.destroy_options(g.options) }
+    if g.compiler != 0 { Vk.destroy_compiler(g.compiler) }
+    let d = g.device
+    if d != 0 {
+        let _ = Vk.wait_idle(d)
+        if g.fence != 0 { Vk.destroy_fence(d, g.fence, 0) }
+        if g.command_pool != 0 { Vk.destroy_command_pool(d, g.command_pool, 0) }
+        if g.descriptor_pool != 0 { Vk.destroy_descriptor_pool(d, g.descriptor_pool, 0) }
+        for pipeline in g.pipelines.values_view() { Vk.destroy_pipeline(d, pipeline, 0) }
+        if g.layout != 0 { Vk.destroy_pipeline_layout(d, g.layout, 0) }
+        if g.set_layout != 0 { Vk.destroy_set_layout(d, g.set_layout, 0) }
+        vk_free_slot(d, g.packed)
+        vk_free_slot(d, g.output)
+        vk_free_slot(d, g.c)
+        vk_free_slot(d, g.b)
+        vk_free_slot(d, g.a)
+        Vk.destroy_device(d, 0)
+    }
+    if g.instance != 0 { Vk.destroy_instance(g.instance, 0) }
+    vk_keep(g.scratch)
+}
+
+priv fn vk_pipeline(mut g: Gpu, key: str, shader: str) -> u64 needs { Vk } fails { Fault } {
+    if g.pipelines.lookup(key) is .Some(handle) { return handle }
+    if key.is_empty() || shader.is_empty() { fail .Device("Missing GLSL source or pipeline key: '$key'") }
+    // shaderc_compute_shader; the SPIR-V bytes are borrowed until release.
+    let result = Vk.compile(g.compiler, shader, 2, c"studio.comp", c"main", g.options)
+    if result == 0 { fail .Device("shaderc failed to allocate compilation result for $key") }
+    defer Vk.release(result)
+    if Vk.status(result) != 0 {
+        let message = Vk.message(result).to_str() ?? "Invalid shaderc diagnostic"
+        fail .Device("GLSL $key: $message")
+    }
+    let code = VkModuleInfo { size: Vk.spirv_size(result), code: Vk.spirv(result) }
+    let module: u64 = 0
+    vk_result(Vk.shader_module(g.device, code, 0, mut module), "Create shader module $key")?
+    defer Vk.destroy_shader_module(g.device, module, 0)
+    let info = VkComputeInfo { module, name: c"main".as_ptr(), layout: g.layout }
+    let pipeline: u64 = 0
+    vk_result(Vk.pipeline(g.device, 0, 1, info, 0, mut pipeline), "Create compute pipeline $key")?
+    g.pipelines.insert(key.clone(), pipeline)
+    pipeline
+}
+
+priv fn vk_slot(mut slot: VkSlot, device: u64, coherent: u32, cached: u32, limit: u64, bytes: u64) needs { Vk } fails { Fault } {
+    let size: u64 = if bytes == 0 { 4 } else { bytes }
+    if size <= slot.capacity {
+        slot.range = size
+        return
+    }
+    vk_free_slot(device, slot)
+    slot = VkSlot {}
+    // Round up to 64 KiB for nearby shapes, never doubling large allocations.
+    let capacity = std.num.min(limit, ((size + 65535) / 65536) * 65536)
+    let buffer: u64 = 0
+    vk_result(Vk.buffer(device, VkBufferInfo { size: capacity }, 0, mut buffer), "Create storage buffer")?
+    errdefer Vk.destroy_buffer(device, buffer, 0)
+    let req = VkRequirements {}
+    Vk.requirements(device, buffer, mut req)
+    let compatible = coherent & req.types
+    if compatible == 0 { fail .Device("No coherent memory type for storage buffers") }
+    let choices = if (compatible & cached) != 0 { compatible & cached } else { compatible }
+    let index: u32 = 0
+    while ((choices >> index) & 1) == 0 { index += 1 }
+    let info = VkAllocateInfo { size: req.size, memory_type: index }
+    let memory: u64 = 0
+    vk_result(Vk.allocate(device, info, 0, mut memory), "Allocate ${req.size} bytes of Vulkan memory")?
+    errdefer Vk.free(device, memory, 0)
+    vk_result(Vk.bind(device, buffer, memory, 0), "Bind storage buffer")?
+    let address: u64 = 0
+    vk_result(Vk.map(device, memory, 0, capacity, 0, mut address), "Map storage buffer")?
+    slot = VkSlot { buffer, memory, address, capacity, range: size }
+}
+
+priv fn vk_upload(slot: VkSlot, values: [f32]) needs { Vk, std.Unsafe } {
+    if values.is_empty() {
+        vk_put32(slot.address, 0, 0)
+    } else {
+        let _ = Vk.upload_floats(slot.address, values, slot.range)
+    }
+}
+
+priv fn vk_descriptor(p: u64, slot: VkSlot) needs { std.Unsafe } {
+    vk_put64(p, 0, slot.buffer)
+    vk_put64(p, 8, 0)
+    vk_put64(p, 16, slot.range)
+}
+
+priv fn vk_bindings(g: Gpu, set: u64, b: VkSlot, output: VkSlot) needs { Vk, std.Unsafe } {
+    // One write spans four compatible consecutive bindings (Vulkan descriptor
+    // write rollover). The exact logical range, not bucket capacity, is visible.
+    let p = g.scratch.base
+    vk_descriptor(p, g.a)
+    vk_descriptor(p + 24, b)
+    vk_descriptor(p + 48, g.c)
+    vk_descriptor(p + 72, output)
+    Vk.update_set(g.device, 1, VkDescriptorWrite { set, buffers: p }, 0, 0)
+}
+
+priv fn vk_check_grid(limit: VkGrid, grid: VkGrid) fails { Fault } {
+    if grid.x == 0 || grid.y == 0 || grid.z == 0 || grid.x > limit.x || grid.y > limit.y || grid.z > limit.z {
+        fail .Device("Invalid Vulkan workgroup count (${grid.x}, ${grid.y}, ${grid.z}); limits (${limit.x}, ${limit.y}, ${limit.z})")
+    }
+}
+
+priv fn vk_record(g: Gpu, pipeline: u64, set: u64, grid: VkGrid) needs { Vk } {
+    Vk.bind_pipeline(g.command, 1, pipeline)
+    Vk.bind_set(g.command, 1, g.layout, 0, 1, set, 0, 0)
+    Vk.dispatch(g.command, grid.x.to_u32(), grid.y.to_u32(), grid.z.to_u32())
+}
+
+priv fn vk_submit(mut g: Gpu, pipeline: u64, grid: VkGrid, params: [u32], prepare: u64, prepare_grid: VkGrid) needs { Vk, std.Unsafe } fails { Fault } {
+    let p = g.scratch.base
+    if prepare != 0 {
+        vk_bindings(g, g.prepare_set, g.b, g.packed)
+        vk_bindings(g, g.set, g.packed, g.output)
+    } else {
+        vk_bindings(g, g.set, g.b, g.output)
+    }
+    // RESET_COMMAND_BUFFER permits an implicit reset on begin. Both passes
+    // share one layout, so push constants remain valid across the barrier.
+    let cmd = g.command
+    vk_result(Vk.begin(cmd, VkBeginInfo {}), "Begin compute commands")?
+    if !params.is_empty() { Vk.push(cmd, g.layout, VK_COMPUTE, 0, (params.len() * 4).to_u32(), params) }
+    if prepare != 0 {
+        vk_record(g, prepare, p + 104, prepare_grid)
+        // COMPUTE_SHADER / SHADER_WRITE -> COMPUTE_SHADER / SHADER_READ
+        Vk.barrier(cmd, 0x800, 0x800, 0, 1, VkMemoryBarrier { dst: 0x20 }, 0, 0, 0, 0)
+    }
+    vk_record(g, pipeline, p + 96, grid)
+    // COMPUTE_SHADER / SHADER_WRITE -> HOST / HOST_READ. Coherent memory
+    // needs no flush on submission and no invalidate after fence completion.
+    Vk.barrier(cmd, 0x800, 0x4000, 0, 1, VkMemoryBarrier { dst: 0x2000 }, 0, 0, 0, 0)
+    vk_result(Vk.end(cmd), "End compute commands")?
+    vk_result(Vk.reset_fences(g.device, 1, p + 120), "Reset compute fence")?
+    g.lost = true
+    vk_result(Vk.submit(g.queue, 1, VkSubmitInfo { commands: p + 112 }, g.fence), "Submit Vulkan compute")?
+    vk_result(Vk.wait(g.device, 1, p + 120, 1, std.u64.MAX), "Wait for Vulkan compute")?
+    g.lost = false
+}
+
+priv fn vk_run(mut g: Gpu, key: str, shader: str, a: [f32], b: [u8], k: [f32], c: [f32], mut out: [f32], params: [u32], grid: VkGrid, prepare_key: str, prepare_shader: str, scratch_bytes: u64, prepare_grid: u64) needs { Vk, std.Unsafe } fails { Fault } {
+    if g.lost { fail .Device("Vulkan queue failed; reopen the device before dispatching") }
+    if params.len() > 32 { fail .Device("Vulkan push constants exceed 128 bytes") }
+    if out.is_empty() { fail .Device("Empty Vulkan output buffer") }
+    vk_check_grid(g.grid, grid)?
+    let limit = g.limit
+    let b_bytes = b.len() + k.len() * 4
+    if a.len() > limit / 4 || b_bytes > limit || c.len() > limit / 4 || out.len() > limit / 4 || scratch_bytes > limit {
+        fail .Device("Vulkan storage buffer exceeds $limit bytes; split the operation into smaller tiles")
+    }
+    let pre_grid = VkGrid { x: prepare_grid }
+    let prepare: u64 = 0
+    if scratch_bytes != 0 {
+        vk_check_grid(g.grid, pre_grid)?
+        prepare = vk_pipeline(mut g, prepare_key, prepare_shader)?
+    }
+    let pipeline = vk_pipeline(mut g, key, shader)?
+    let d = g.device
+    let coherent = g.coherent
+    let cached = g.cached
+    vk_slot(mut g.a, d, coherent, cached, limit, a.len() * 4)?
+    vk_slot(mut g.b, d, coherent, cached, limit, b_bytes)?
+    vk_slot(mut g.c, d, coherent, cached, limit, c.len() * 4)?
+    vk_slot(mut g.output, d, coherent, cached, limit, out.len() * 4)?
+    if scratch_bytes != 0 { vk_slot(mut g.packed, d, coherent, cached, limit, scratch_bytes)? }
+    vk_upload(g.a, a)
+    if b.is_empty() { vk_upload(g.b, k) } else { let _ = Vk.upload(g.b.address, b) }
+    vk_upload(g.c, c)
+    vk_submit(mut g, pipeline, grid, params, prepare, pre_grid)?
+    let _ = Vk.download(mut out, g.output.address, g.output.range)
+}
+
+/// Bind A, raw weights, C and a write-only output as storage buffers 0..3.
+/// Keys must identify identical GLSL; a cache hit does not need source text.
+pub fn Gpu.dispatch(mut g: Gpu, key: str, shader: str, a: [f32], b: [u8], c: [f32], mut out: [f32], params: [u32], x: u64, y: u64, z: u64) needs { Vk, std.Unsafe } fails { Fault } {
+    vk_run(mut g, key, shader, a, b, [], c, mut out, params, VkGrid { x, y, z }, "", "", 0, 0)?
+}
+
+/// Same contract as dispatch but the second input is a float tensor.
+pub fn Gpu.flash(mut g: Gpu, key: str, shader: str, a: [f32], b: [f32], c: [f32], mut out: [f32], params: [u32], x: u64, y: u64, z: u64) needs { Vk, std.Unsafe } fails { Fault } {
+    vk_run(mut g, key, shader, a, [], b, c, mut out, params, VkGrid { x, y, z }, "", "", 0, 0)?
+}
+
+/// Run a preparation kernel into scratch binding 3, then consume that same
+/// allocation as binding 1 without a host copy or second queue submission.
+pub fn Gpu.packed(mut g: Gpu, key: str, shader: str, a: [f32], b: [u8], c: [f32], mut out: [f32], params: [u32], x: u64, y: u64, z: u64, prepare_key: str, prepare_shader: str, scratch_bytes: u64, prepare_grid: u64) needs { Vk, std.Unsafe } fails { Fault } {
+    if scratch_bytes == 0 { fail .Device("Empty Vulkan preparation buffer") }
+    if prepare_key == key { fail .Device("Preparation and compute pipelines require different keys") }
+    vk_run(mut g, key, shader, a, b, [], c, mut out, params, VkGrid { x, y, z }, prepare_key, prepare_shader, scratch_bytes, prepare_grid)?
+}

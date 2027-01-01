@@ -1,0 +1,263 @@
+namespace studio
+
+priv fn vk_result(status: i32, operation: str) fails { Fault } {
+    if status == 0 { return }
+    let reason = match status {
+        -1 => "out of host memory"
+        -2 => "out of device memory"
+        -3 => "initialization failed"
+        -4 => "device lost (GPU fault or job timeout)"
+        -5 => "could not map device memory"
+        -7 => "required extension unavailable"
+        -8 => "required feature unavailable"
+        -9 => "incompatible Vulkan driver"
+        -10 => "allocation limit reached"
+        2 => "timeout"
+        5 => "device list changed during enumeration"
+        _ => "Vulkan error"
+    }
+    fail .Device("$operation: $reason (VkResult $status)")
+}
+
+// Storage for C arrays and the nested structures referenced by pNext. The base
+// is memcpy's return value after copying the first VkStructureType (or zero).
+// Never resize these vectors: the pointers are borrowed until the owning call
+// completes, including when a native routine writes back through a nested ptr.
+priv struct VkBlock {
+    words: Vec<u64>
+    base: u64
+}
+
+priv fn vk_block(bytes: u64, tag: u64) -> VkBlock needs { Vk } {
+    let words = Vec.filled<u64>((bytes + 7) / 8, 0)
+    let header: [u64; 1] = [tag]
+    let base = Vk.header(mut words, header, 8)
+    VkBlock { words: move words, base }
+}
+
+priv fn vk_keep(_storage: VkBlock) {}
+
+priv fn vk_u32(base: u64, offset: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(base + offset).read()
+}
+
+priv fn vk_put32(base: u64, offset: u64, value: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(base + offset).write(value)
+}
+
+priv fn vk_put64(base: u64, offset: u64, value: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(base + offset).write(value)
+}
+
+priv fn vk_name_is(address: u64, name: str) -> bool needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u8>(address)
+    for i in 0..name.len() {
+        if p.read_at(i) != name.byte(i) { return false }
+    }
+    p.read_at(name.len()) == 0
+}
+
+priv fn vk_extensions(physical: u64) -> bool needs { Vk, std.Unsafe } fails { Fault } {
+    let count: u32 = 0
+    vk_result(Vk.extensions(physical, 0, mut count, 0), "Enumerate Vulkan extensions")?
+    if count == 0 { return false }
+    // VkExtensionProperties: char extensionName[256], uint32_t specVersion.
+    let list = vk_block(count.to_u64() * 260, 0)
+    defer vk_keep(list)
+    vk_result(Vk.extensions(physical, 0, mut count, list.base), "Read Vulkan extensions")?
+    let coop = false
+    let bf16 = false
+    for i in 0..count.to_u64() {
+        let name = list.base + i * 260
+        if vk_name_is(name, "VK_KHR_cooperative_matrix") { coop = true }
+        if vk_name_is(name, "VK_KHR_shader_bfloat16") { bf16 = true }
+    }
+    coop && bf16
+}
+
+priv fn vk_matrix16(instance: u64, physical: u64) -> bool needs { Vk, std.Unsafe } fails { Fault } {
+    let query = Vk.instance_proc(instance, c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR")
+    if query == 0 { fail .Device("Vulkan loader lacks the KHR cooperative matrix query") }
+    let count: u32 = 0
+    vk_result(Vk.matrix_shapes(query, physical, mut count, 0), "Enumerate cooperative matrices")?
+    if count == 0 { return false }
+    // Each VkCooperativeMatrixPropertiesKHR needs an initialized sType/pNext.
+    let shapes = vk_block(count.to_u64() * 56, 1000506001)
+    defer vk_keep(shapes)
+    for i in 1..count.to_u64() { vk_put32(shapes.base, i * 56, 1000506001) }
+    vk_result(Vk.matrix_shapes(query, physical, mut count, shapes.base), "Read cooperative matrices")?
+    let fp16 = false
+    let bf16 = false
+    for i in 0..count.to_u64() {
+        let p = shapes.base + i * 56
+        if vk_u32(p, 16) != 16 || vk_u32(p, 20) != 16 || vk_u32(p, 24) != 16 { continue }
+        // A and B have identical types; C and result are FP32. Subgroup scope,
+        // no saturating accumulation. Test the actual advertised shapes.
+        let component = vk_u32(p, 28)
+        if vk_u32(p, 32) != component || vk_u32(p, 36) != 1 || vk_u32(p, 40) != 1 { continue }
+        if vk_u32(p, 44) != 0 || vk_u32(p, 48) != 3 { continue }
+        if component == 0 { fp16 = true }
+        if component == 1000141000 { bf16 = true }
+    }
+    fp16 && bf16
+}
+
+priv fn vk_physical(mut g: Gpu) -> u64 needs { Vk, std.Unsafe } fails { Fault } {
+    let count: u32 = 0
+    vk_result(Vk.devices(g.instance, mut count, 0), "Enumerate Vulkan devices")?
+    if count == 0 { fail .Device("Vulkan found no physical devices") }
+    let list = vk_block(count.to_u64() * 8, 0)
+    defer vk_keep(list)
+    vk_result(Vk.devices(g.instance, mut count, list.base), "Read Vulkan devices")?
+    let handles = std.ffi.Ptr.from_raw<u64>(list.base)
+    let p = g.scratch.base
+    for i in 0..count.to_u64() {
+        let physical = handles.read_at(i)
+        if !vk_extensions(physical)? { continue }
+        // VkPhysicalDeviceProperties2 (840), VkPhysicalDeviceSubgroupProperties
+        // (32), VkPhysicalDeviceCooperativeMatrixPropertiesKHR (24).
+        vk_put64(p, 0, 1000059001)
+        vk_put64(p, 8, p + 840)
+        vk_put64(p, 840, 1000094000)
+        vk_put64(p, 848, p + 872)
+        vk_put64(p, 872, 1000506002)
+        vk_put64(p, 880, 0)
+        Vk.properties(physical, p)
+        // Register layouts used by the shaders are specific to Apple GPUs.
+        if vk_u32(p, 16) < VK_VERSION || vk_u32(p, 24) != 0x106b { continue }
+        if vk_u32(p, 856) != 32 || (vk_u32(p, 860) & VK_COMPUTE) == 0 { continue }
+        if (vk_u32(p, 864) & 31) != 31 || (vk_u32(p, 888) & VK_COMPUTE) == 0 { continue }
+        if !vk_matrix16(g.instance, physical)? { continue }
+        g.limit = vk_u32(p, 340).to_u64()
+        g.grid = VkGrid { x: vk_u32(p, 532).to_u64(), y: vk_u32(p, 536).to_u64(), z: vk_u32(p, 540).to_u64() }
+        return physical
+    }
+    fail .Device("Requires Apple Vulkan 1.3+ with 32-lane compute subgroups and FP16/BF16 16x16x16 cooperative matrices (Borealis)")
+}
+
+priv fn vk_family(physical: u64) -> u32 needs { Vk, std.Unsafe } fails { Fault } {
+    let count: u32 = 0
+    Vk.families(physical, mut count, 0)
+    if count == 0 { fail .Device("Vulkan device has no queue families") }
+    let list = vk_block(count.to_u64() * 24, 0)
+    defer vk_keep(list)
+    Vk.families(physical, mut count, list.base)
+    let shared: Option<u32> = .None
+    for i in 0..count.to_u64() {
+        let flags = vk_u32(list.base, i * 24)
+        if (flags & 2) != 0 {
+            if (flags & 1) == 0 { return i.to_u32() }
+            shared = .Some(i.to_u32())
+        }
+    }
+    let .Some(index) = shared else { fail .Device("Vulkan device lacks a compute queue") }
+    index
+}
+
+// Query and then enable only the required feature bits. In particular do not
+// enable sparse residency or buffer-address capture/replay on Borealis.
+priv fn vk_features(physical: u64, mut storage: VkBlock) needs { Vk, std.Unsafe } fails { Fault } {
+    let base = storage.base
+    // LP64 byte offsets of VkPhysicalDeviceFeatures2, Vulkan11, Vulkan12,
+    // Vulkan13, ShaderBfloat16KHR and CooperativeMatrixKHR in the same block.
+    let tags: [u64; 6] = [1000059000, 49, 51, 53, 1000141000, 1000506000]
+    let at: [u64; 6] = [0, 240, 304, 512, 592, 624]
+    let bits: [u64; 15] = [
+        16 + 160, 16 + 164, // shaderInt64, shaderInt16
+        240 + 16, // storageBuffer16BitAccess
+        304 + 24, 304 + 44, 304 + 48, // storageBuffer8BitAccess, shaderFloat16, shaderInt8
+        304 + 140, 304 + 152, // scalarBlockLayout, shaderSubgroupExtendedTypes
+        304 + 180, 304 + 184, 304 + 200, // Vulkan memory model, device scope, subgroupBroadcastDynamicId
+        512 + 72, // maintenance4 (LocalSizeId with SPIR-V 1.6)
+        592 + 16, 592 + 24, // shaderBFloat16Type, shaderBFloat16CooperativeMatrix
+        624 + 16, // cooperativeMatrix
+    ]
+    for pass in 0..2 {
+        for word in mut storage.words { word = 0 }
+        for i in 0..6 {
+            vk_put64(base, at[i], tags[i])
+            if i < 5 { vk_put64(base, at[i] + 8, base + at[i + 1]) }
+        }
+        if pass == 0 {
+            Vk.features(physical, base)
+            for bit in bits {
+                if vk_u32(base, bit) == 0 {
+                    fail .Device("Missing Vulkan shader features: require 8/16-bit storage, FP16/BF16, scalar layout, subgroups, Vulkan memory model and maintenance4")
+                }
+            }
+        } else {
+            for bit in bits { vk_put32(base, bit, 1) }
+        }
+    }
+}
+
+priv fn vk_start(mut g: Gpu) needs { Vk, std.Unsafe } fails { Fault } {
+    let p = g.scratch.base
+    // VkApplicationInfo, with unused optional strings null.
+    vk_put64(p, 16, c"Qwen Image Studio".as_ptr())
+    vk_put32(p, 44, VK_VERSION)
+    vk_result(Vk.instance(VkInstanceInfo { application: p }, 0, mut g.instance), "Create Vulkan 1.3 instance")?
+    let physical = vk_physical(mut g)?
+    let family = vk_family(physical)?
+    Vk.memory_types(physical, p)
+    for i in 0..vk_u32(p, 0).to_u64() {
+        let flags = vk_u32(p, 4 + 8 * i)
+        if (flags & 7) == 7 {
+            // DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT, prefer cached for readback.
+            let bit: u32 = 1 << i.to_u32()
+            g.coherent |= bit
+            if (flags & 8) != 0 { g.cached |= bit }
+        }
+    }
+    if g.coherent == 0 { fail .Device("No coherent host-visible Vulkan device memory") }
+    vk_features(physical, mut g.scratch)?
+    // Device queue info, one float priority and two extension names follow
+    // the feature chain (648 bytes). All pointers live through vkCreateDevice.
+    let queue = p + 648
+    vk_put32(queue, 0, 2)
+    vk_put32(queue, 20, family)
+    vk_put32(queue, 24, 1)
+    vk_put64(queue, 32, queue + 40)
+    vk_put32(queue, 40, 0x3f800000)
+    vk_put64(queue, 48, c"VK_KHR_cooperative_matrix".as_ptr())
+    vk_put64(queue, 56, c"VK_KHR_shader_bfloat16".as_ptr())
+    let info = VkDeviceInfo { next: p, queues: queue, extensions: queue + 48 }
+    vk_result(Vk.device(physical, info, 0, mut g.device), "Create Vulkan compute device")?
+    let d = g.device
+    Vk.device_queue(d, family, 0, mut g.queue)
+    // Four consecutive and identically typed VkDescriptorSetLayoutBindings.
+    for i in 0..4 {
+        let binding = p + i * 24
+        vk_put32(binding, 0, i.to_u32())
+        vk_put32(binding, 4, VK_STORAGE)
+        vk_put32(binding, 8, 1)
+        vk_put32(binding, 12, VK_COMPUTE)
+        vk_put64(binding, 16, 0)
+    }
+    vk_result(Vk.set_layout(d, VkSetLayoutInfo { bindings: p }, 0, mut g.set_layout), "Create storage layout")?
+    vk_put64(p, 0, g.set_layout)
+    vk_put32(p, 8, VK_COMPUTE)
+    vk_put32(p, 12, 0)
+    vk_put32(p, 16, 128)
+    vk_result(Vk.pipeline_layout(d, VkLayoutInfo { layouts: p, ranges: p + 8 }, 0, mut g.layout), "Create compute layout")?
+    vk_put32(p, 24, VK_STORAGE)
+    vk_put32(p, 28, 8)
+    vk_result(Vk.descriptor_pool(d, VkDescriptorPoolInfo { sizes: p + 24 }, 0, mut g.descriptor_pool), "Create descriptor pool")?
+    let set = VkDescriptorSetInfo { pool: g.descriptor_pool, layouts: p }
+    vk_result(Vk.descriptor_set(d, set, mut g.set), "Allocate compute descriptors")?
+    vk_result(Vk.descriptor_set(d, set, mut g.prepare_set), "Allocate preparation descriptors")?
+    vk_result(Vk.command_pool(d, VkCommandPoolInfo { family }, 0, mut g.command_pool), "Create command pool")?
+    vk_result(Vk.command_buffer(d, VkCommandBufferInfo { pool: g.command_pool }, mut g.command), "Allocate command buffer")?
+    vk_result(Vk.fence(d, VkFenceInfo {}, 0, mut g.fence), "Create completion fence")?
+    // Permanent handle arrays follow the four descriptor buffer records (96B).
+    vk_put64(p, 96, g.set)
+    vk_put64(p, 104, g.prepare_set)
+    vk_put64(p, 112, g.command)
+    vk_put64(p, 120, g.fence)
+    g.compiler = Vk.compiler()
+    if g.compiler == 0 { fail .Device("shaderc compiler initialization failed") }
+    g.options = Vk.options()
+    if g.options == 0 { fail .Device("shaderc options initialization failed") }
+    Vk.target(g.options, 0, VK_VERSION)
+    Vk.optimize(g.options, 2)
+}
