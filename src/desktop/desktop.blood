@@ -181,7 +181,7 @@ priv fn desk_window(s: DeskState, mut sh: ui.app.Shell<u64, DeskMsg>) {
     sh.on_close(.Close)
     sh.on_quit(.Close)
     if s.host == 0 { sh.frame() }
-    if !s.folder.is_empty() { sh.every("renderer", std.time.millis(350), .Tick) }
+    if !s.folder.is_empty() { sh.every("renderer", std.time.millis(200), .Tick) }
     if s.printed < 4 { sh.every("prints", std.time.millis(20), .Print) }
     else if desk_wanted(s).is_some() { sh.every("thumbnails", std.time.millis(30), .Thumbnail) }
     if !s.note.is_empty() && !s.bad && !s.ready { sh.every("note-${s.note_id}", std.time.millis(4500), .ClearNote) }

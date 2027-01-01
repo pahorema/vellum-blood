@@ -48,7 +48,7 @@ priv fn record_time(dir: str, stage: str, start: u64) needs { std.sys.Fs } fails
 }
 
 priv fn denoise(mut gpu: Gpu, w: Weights, job: Job, refs: [Latent], ctx: Context, uncond: Option<Context>,
-    mut positive_cache: PrefixCache, mut negative_cache: PrefixCache, mut z: Latent, grid: [f32], dir: str, batch: u64)
+    mut positive_cache: PrefixCache, mut negative_cache: PrefixCache, mut z: Latent, grid: [f32], dir: str, batch: u64, previews: bool)
     needs { Vk, Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     for i in 0..grid.len() - 1 {
         let begin = std.perf.now_ns()
@@ -61,7 +61,11 @@ priv fn denoise(mut gpu: Gpu, w: Weights, job: Job, refs: [Latent], ctx: Context
             progress("$label · guidance")?
             predict(mut gpu, w, other, refs, z, t, mut negative_cache, job.cache)?
         } else { Vec.new<f32>() }
-        advance(mut z.data, positive, negative, job.cfg.to_f32(), grid[i + 1] - t)?
+        advance(mut z.data, mut positive, negative, job.cfg.to_f32(), t, grid[i + 1], previews)?
+        if previews {
+            let number = batch * (grid.len() - 1) + i + 1
+            publish_preview(dir, number, preview_image(positive, z.width, z.height))
+        }
         record_time(dir, label, begin)?
     }
 }
@@ -95,6 +99,7 @@ priv fn render(mut gpu: Gpu, job: Job, dir: str) -> str
         fail .Invalid("Images alone fill the 200,000-token workspace; reduce reference resolution or target size")
     }
     let grid = schedule(job, width * height / 256)?
+    let previews = std.sys.Fs.exists("$dir/previews") ?? false
     let use_cfg = job.cfg > 1.0 && (!job.negative.is_empty() || !job.negative_embeddings.is_empty())
     progress("Encoding prompt")?
     let ctx = prompt_context(mut gpu, job, images, false, job.prompt)?
@@ -125,7 +130,7 @@ priv fn render(mut gpu: Gpu, job: Job, dir: str) -> str
         let z = if job.latents.is_empty() {
             Noise.draw(mut rng, width / 16, height / 16)
         } else { read_latent(job.latents, width / 16, height / 16)? }
-        denoise(mut gpu, w, job, refs, ctx, uncond, mut positive_cache, mut negative_cache, mut z, grid, dir, batch)?
+        denoise(mut gpu, w, job, refs, ctx, uncond, mut positive_cache, mut negative_cache, mut z, grid, dir, batch, previews)?
         let started = std.perf.now_ns()
         let label = "Decoding image ${batch + 1}/${output_count(job)}"
         store("$dir/stage", label)?

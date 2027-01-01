@@ -168,6 +168,8 @@ priv struct DeskState {
     record: u64 = 0
     index: u64 = 0
     pending: DeskRecord = DeskRecord { job: Job {}, date: "" }
+    preview: DeskPhoto = DeskPhoto {}
+    preview_number: u64 = 0
     folder: str = ""
     progress: str = ""
     fraction: f32 = 0.0

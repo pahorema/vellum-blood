@@ -110,14 +110,18 @@ pub fn Noise.draw(mut rng: Noise, width: u64, height: u64) -> Latent {
     Latent { width, height, data: move data }
 }
 
-priv fn advance(mut target: [f32], positive: [f32], negative: [f32], cfg: f32, delta: f32) fails { Fault } {
+// For previews reuse the spent velocity buffer for the clean estimate x0.
+// The next Euler sample itself is still mostly noise early in the schedule.
+priv fn advance(mut target: [f32], mut positive: [f32], negative: [f32], cfg: f32, sigma: f32, next_sigma: f32, preview: bool) fails { Fault } {
     if positive.len() != target.len() || (!negative.is_empty() && negative.len() != target.len()) {
         fail .Model("Denoiser returned an incompatible velocity field")
     }
+    let delta = next_sigma - sigma
     for i in 0..target.len() {
         let velocity = if negative.is_empty() { positive[i] } else { negative[i] + cfg * (positive[i] - negative[i]) }
         let next = target[i] + velocity * delta
         if !next.is_finite() { fail .Model("Non-finite latent at element $i") }
+        if preview { positive[i] = if next_sigma == 0.0 { next } else { target[i] - sigma * velocity } }
         target[i] = next
     }
 }

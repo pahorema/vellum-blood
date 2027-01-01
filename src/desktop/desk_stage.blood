@@ -116,9 +116,7 @@ priv fn desk_tint_at(t: f32) -> ui.Color {
     if t < 0.5 { desk_c(DESK_APRICOT).mix_srgb(desk_c(DESK_ROSE), t * 2.0) } else { desk_c(DESK_ROSE).mix_srgb(desk_c(DESK_IRIS), t * 2.0 - 1.0) }
 }
 
-// The sheet that will hold the picture, folding itself: creases while the prompt is read,
-// then one facet at a time as layers finish. It moves only with real progress, so the GPU
-// stays with the render instead of an animation.
+// Fold the sheet with actual progress until the first preview is ready.
 priv fn desk_folds(mut c: ui.canvas.Ctx, size: ui.Size, creased: f32, fraction: f32) {
     let cols = std.num.clamp(std.f32.round(std.f32.sqrt(54.0 * size.w / size.h)), 3.0, 18.0).to_u64()
     let rows = std.num.max(3, 54 / cols)
@@ -168,6 +166,7 @@ priv fn desk_folds(mut c: ui.canvas.Ctx, size: ui.Size, creased: f32, fraction: 
 }
 
 priv fn desk_pending_size(s: DeskState) -> (u64, u64) {
+    if !s.preview.texture.is_none() { return (s.preview.width, s.preview.height) }
     let job: view Job = s.pending.job
     if job.width != 0 { return (job.width, job.height) }
     if s.refs.is_empty() { (1, 1) } else { (s.refs[s.refs.len() - 1].image.width, s.refs[s.refs.len() - 1].image.height) }
@@ -179,10 +178,16 @@ priv fn desk_pending(mut v: ui.View<DeskMsg>, s: DeskState, w: f32, h: f32) {
     let style = v.style(ui.Style {
         bg: .Some(desk_c(0x171718)), radius: 3.0, clip_children: true, fade_enter: true, shadow_blur: 46.0, shadow_dy: 16.0, shadow_alpha: 0.5
     })
-    let creased = desk_warmth(s.progress)
     v.stack("sheet", ui.Box { w: desk_fixed(size.w), h: desk_fixed(size.h), style }) { mut v =>
-        v.canvas_static("folds", size) { mut c =>
-            desk_folds(mut c, size, creased, s.fraction)
+        if s.preview.texture.is_none() {
+            let creased = desk_warmth(s.progress)
+            v.canvas_static("folds", size) { mut c =>
+                desk_folds(mut c, size, creased, s.fraction)
+            }
+        } else {
+            if s.pending.rgba && s.checker && !s.grid.is_none() { v.image("checker", size, s.grid) }
+            v.image("preview", size, s.preview.texture)
+            v.describe_image("Preview of the image being rendered")
         }
     }
     v.describe_label("Rendering")
@@ -290,6 +295,10 @@ priv fn desk_pending_bar(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
     desk_label(mut v, "${(s.fraction * 100.0).to_u64()}%", 36.0, DESK_SERIF, DESK_TEXT)
     v.spacer("gap", desk_fixed(4.0), desk_fixed(1.0))
     let left = if s.stopping { "Stopping after the current operation" } else if s.remaining != 0 { "About ${desk_elapsed(s.remaining)} left" } else { "${desk_elapsed(s.elapsed)} so far" }
+    if !s.preview.texture.is_none() && !s.stopping {
+        let step = (s.preview_number - 1) % s.pending.job.steps + 1
+        left = "Preview $step/${s.pending.job.steps}  ·  $left"
+    }
     desk_legend(mut v, desk_phase(s.progress), left)
     if room >= 480.0 { desk_button(mut v, "detail", "Details", .Hug, 34.0, .Quiet, .Detail) }
 }

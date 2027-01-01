@@ -233,7 +233,32 @@ priv fn desk_phase(status: str) -> str {
     "Reading the prompt"
 }
 
-priv fn desk_stopped(mut s: DeskState) {
+priv fn desk_clear_preview(mut s: DeskState) needs { ui.WindowHost } {
+    desk_release(s.host, s.preview)
+    s.preview = DeskPhoto {}
+}
+
+priv fn desk_next_preview(mut s: DeskState) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let .Some((number, pixels)) = take_preview(s.folder, s.preview_number) else { return false }
+    // A linear alpha estimate is noisy even for opaque images. Only expose
+    // transparency when requested, with a tighter range than the final VAE.
+    for i in 0..pixels.width * pixels.height {
+        let at = i * 4 + 3
+        let a = pixels.rgba[at]
+        pixels.rgba[at] = if s.pending.rgba { preview_byte((a.to_f32() - 80.0) * 3.0) } else { 255 }
+    }
+    let texture = desk_upload(s.host, pixels) ?? return false
+    desk_clear_preview(mut s)
+    s.preview = DeskPhoto { texture, width: pixels.width, height: pixels.height }
+    s.preview_number = number
+    let total = s.pending.job.steps * output_count(s.pending.job)
+    s.fraction = std.num.max(s.fraction, number.to_f32() / total.to_f32())
+    true
+}
+
+priv fn desk_stopped(mut s: DeskState) needs { ui.WindowHost } {
+    desk_clear_preview(mut s)
+    s.preview_number = 0
     s.folder = ""
     s.progress = ""
     s.stopping = false
@@ -241,9 +266,11 @@ priv fn desk_stopped(mut s: DeskState) {
 
 priv fn desk_tick(mut s: DeskState) needs { std.sys.Fs, std.sys.Clock, WorkerHost, ui.WindowHost } fails { Fault } {
     if s.folder.is_empty() { return }
-    let status = job_status(s.folder)
     let now = std.sys.Clock.now()
     s.elapsed = (now - s.started) / 1000000000
+    // Give each step a paint, even if the last decode finished between ticks.
+    if desk_next_preview(mut s) { return }
+    let status = job_status(s.folder)
     if status.starts_with("Done: ") {
         desk_stopped(mut s)
         let record = std.mem.replace(mut s.pending, DeskRecord { job: Job {}, date: "" })
@@ -264,6 +291,10 @@ priv fn desk_tick(mut s: DeskState) needs { std.sys.Fs, std.sys.Clock, WorkerHos
         if s.screen == .Pending { desk_settle(mut s) }
     } else {
         if status != s.progress {
+            if !s.preview.texture.is_none() && s.preview_number % s.pending.job.steps == 0 &&
+                (status.starts_with("Image ") || status.starts_with("Encoding prompt ")) {
+                desk_clear_preview(mut s)
+            }
             s.fraction = desk_fraction(status, s.fraction)
             s.progress = move status
         }

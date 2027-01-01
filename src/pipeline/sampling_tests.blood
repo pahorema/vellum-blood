@@ -32,8 +32,37 @@ test "seed 42 reproduces Torch CPU BF16 samples after spatial packing" {
 
 test "true CFG mixes velocity before the negative Euler increment" {
     let x: Vec<f32> = [2.0, -0.5]
-    advance(mut x, [1.0, 0.0], [3.0, -1.0], 2.0, -0.5)?
+    let positive: Vec<f32> = [1.0, 0.0]
+    advance(mut x, mut positive, [3.0, -1.0], 2.0, 1.0, 0.5, true)?
     assert x[0] == 2.5 && x[1] == -1.0
+    assert positive[0] == 3.0 && positive[1] == -1.5
+}
+
+test "each Turbo step produces a distinct ordered preview without changing the sampled latent" {
+    provide { std.sys.MemFs } {
+        mkdir("run/previews")?
+        let grid = schedule(Job {}, 8)?
+        let rng = Noise.new(42)
+        let z = Noise.draw(mut rng, 4, 2)
+        let plain = z.data.clone()
+        for i in 0..grid.len() - 1 {
+            let prediction = Noise.draw(mut rng, 4, 2)
+            let velocity = prediction.data.clone()
+            advance(mut plain, mut velocity, [], 1.0, grid[i], grid[i + 1], false)?
+            advance(mut z.data, mut prediction.data, [], 1.0, grid[i], grid[i + 1], true)?
+            assert z.data == plain
+            if grid[i + 1] == 0.0 { assert prediction.data == z.data }
+            publish_preview("run", i + 1, preview_image(prediction.data, z.width, z.height))
+        }
+        let previous: Vec<u8> = []
+        for i in 0..grid.len() - 1 {
+            let .Some((step, frame)) = take_preview("run", i) else { fail Fault.Invalid("Missing preview") }
+            assert step == i + 1 && frame.width == 8 && frame.height == 4
+            assert frame.rgba != previous
+            previous = move frame.rgba
+        }
+        assert take_preview("run", 0).is_none()
+    }
 }
 
 test "ten references including a mask are legal but an eleventh is not" {

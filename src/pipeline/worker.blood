@@ -36,6 +36,8 @@ priv fn new_job_folder() -> str needs { std.sys.Fs } fails { Fault } {
 pub fn start_job(executable: str, job: Job) -> str needs { std.sys.Fs, std.sys.Process } fails { Fault } {
     validate(job)?
     let dir = new_job_folder()?
+    // Only the desktop has a consumer. Foreground --render jobs skip previews.
+    mkdir("$dir/previews")?
     store("$dir/request.json", std.json.encode(job))?
     let cmd = std.sys.command(executable)
     cmd.args = ["--worker", dir.clone()]
@@ -54,6 +56,32 @@ pub fn start_job(executable: str, job: Job) -> str needs { std.sys.Fs, std.sys.P
     if pid == 0 { fail .Invalid("Could not detach the render worker") }
     store("$dir/pid", "$pid")?
     dir
+}
+
+// One atomic frame per completed step, numbered across the whole batch. A slow
+// window can catch up in order; cap the spool if the window disappears entirely.
+priv fn publish_preview(dir: str, number: u64, frame: image.Image) needs { std.sys.Fs } {
+    let queue = "$dir/previews"
+    if number > 8 { std.sys.Fs.remove("$queue/${number - 8}.png") ?? () }
+    let bytes = image.png_encode(frame) ?? return
+    store("$queue/$number.png", bytes) ?? ()
+}
+
+priv fn take_preview(dir: str, after: u64) -> Option<(u64, Pixels)> needs { std.sys.Fs } {
+    let queue = "$dir/previews"
+    let entries = std.sys.Fs.list(queue) ?? return .None
+    let number = std.u64.MAX
+    for entry in entries {
+        let name: view str = entry.name
+        if !name.ends_with(".png") { continue }
+        let n = std.num.parse_u64(name[..name.len() - 4]) ?? continue
+        if n > after && n < number { number = n }
+    }
+    if number == std.u64.MAX { return .None }
+    let path = "$queue/$number.png"
+    defer { std.sys.Fs.remove(path) ?? () }
+    let pixels = load_pixels(path) ?? return .None
+    .Some((number, move pixels))
 }
 
 // Do not return a terminal UI state until the worker has been reaped. This
