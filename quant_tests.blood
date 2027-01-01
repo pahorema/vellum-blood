@@ -1,0 +1,67 @@
+namespace studio
+
+// Golden reductions from llama.cpp ggml-quants.c dequantize_row_q*_K/Q8_0
+// on two consecutive blocks. Dotting with the ramp checks lane order, while
+// the squared norm catches changes to signs, bit planes and scale decoding.
+priv fn quant_reference(kind: u64, bytes: u64, scale_at: u64, sum: f64, ramp: f64, norm: f64) fails { Fault } {
+    let src = Vec.from_fn<u8>(bytes * 2) { i => (i * i * 7 + i * 72 + 19).to_u8() }
+    let affine = kind is 10 | 12 | 13
+    for b in 0..2 {
+        let at = b * bytes + scale_at
+        src[at] = 0
+        src[at + 1] = if b == 0 { 0x34 } else { 0xb0 }
+        if affine {
+            src[at + 2] = 0
+            src[at + 3] = if b == 0 { 0x38 } else { 0x39 }
+        }
+    }
+    let dst = Vec.filled<f32>(if kind == 8 { 64 } else { 512 }, 0.0)
+    unpack(kind, src, mut dst.view_of_mut())?
+    let s: f64 = 0.0
+    let r: f64 = 0.0
+    let n: f64 = 0.0
+    for i in 0..dst.len() {
+        let x = dst[i].to_f64()
+        s += x
+        r += (i + 1).to_f64() * x
+        n += x * x
+    }
+    assert s == sum
+    assert r == ramp
+    assert n == norm
+}
+
+test "quant mixed blocks agree with GGML" {
+    quant_reference(8, 34, 0, 182.0, 6096.0, 14569.25)?
+    quant_reference(10, 84, 80, -1644.0, -604558.75, 15231.09375)?
+    quant_reference(11, 110, 108, 369.0, 17424.625, 52805.375)?
+    quant_reference(12, 144, 0, 2520.0, -2536910.0, 2204362.0)?
+    quant_reference(13, 176, 0, 8108.0, -6051246.0, 10973916.0)?
+    quant_reference(14, 210, 208, 15726.0, 3403813.0, 39440946.375)?
+}
+
+test "quant IEEE values including subnormals and signed zero" {
+    let out: [f32; 3] = [0.0; 3]
+    unpack(1, b"\x01\x00\x00\x80\x00\x7c", mut out)?
+    assert out[0].to_bits() == 0x33800000
+    assert out[1].to_bits() == 0x80000000
+    assert out[2].to_bits() == 0x7f800000
+    unpack(30, b"\x01\x00\x00\x80\x80\xbf", mut out)?
+    assert out[0].to_bits() == 0x00010000
+    assert out[1].to_bits() == 0x80000000
+    assert out[2] == -1.0
+    unpack(0, b"\x00\x00\x20\xc0\x01\x00\x00\x00\x00\x00\x00\x80", mut out)?
+    assert out[0] == -2.5
+    assert out[1].to_bits() == 1
+    assert out[2].to_bits() == 0x80000000
+}
+
+test "quant malformed extents leave destination untouched" {
+    let input: [u8; 145] = [0; 145]
+    let out: [f32; 256] = [9.0; 256]
+    assert (try unpack(12, input[..143], mut out)).is_err()
+    assert (try unpack(12, input, mut out)).is_err()
+    assert (try unpack(12, input[..144], mut out[..255])).is_err()
+    assert (try unpack(0x10000000c, input[..144], mut out)).is_err()
+    assert out[0] == 9.0 && out[255] == 9.0
+}
