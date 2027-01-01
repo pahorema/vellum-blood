@@ -1,0 +1,119 @@
+namespace studio
+
+// Unsloth's filename is a quantization recipe, not a tensor type. Even the
+// F16 releases contain BF16 tensors. Use each descriptor's GGML block layout.
+priv fn quant_layout(kind: u64) -> gguf.BlockLayout fails { Fault } {
+    if kind is 0 | 1 | 8 | 10 | 11 | 12 | 13 | 14 | 30 {
+        if gguf.block_layout(kind.to_u32()) is .Some(layout) { return layout }
+    }
+    fail .Model("Unsupported GGML tensor type $kind")
+}
+
+@inline(always)
+priv fn quant_half(src: [u8], at: u64) -> f32 {
+    std.f16.from_bits(src.load_u16_le(at)).to_f32()
+}
+
+// Q2_K and Q3_K use two sets of 32 lanes, four bit-pairs per lane.
+// Consecutive groups of 16 share one scale, not one byte plane.
+priv fn quant_q2(src: [u8], mut dst: [f32]) {
+    let d = quant_half(src, 80)
+    let m = quant_half(src, 82)
+    for g in 0..16 {
+        let scale = d * (src[g] & 15).to_f32()
+        let bias = m * (src[g] >> 4).to_f32()
+        let p = 16 + g / 8 * 32 + g % 2 * 16
+        let shift = (g / 2 % 4 * 2).to_u8()
+        for i in 0..16 {
+            dst[g * 16 + i] = scale * ((src[p + i] >> shift) & 3).to_f32() - bias
+        }
+    }
+}
+
+priv fn quant_q3(src: [u8], mut dst: [f32]) {
+    let d = quant_half(src, 108)
+    for g in 0..16 {
+        let lo = (src[96 + g % 8] >> (g / 8 * 4).to_u8()) & 15
+        let hi = (src[104 + g % 4] >> (g / 4 * 2).to_u8()) & 3
+        let scale = d * ((lo | (hi << 4)).to_f32() - 32.0)
+        let h = g % 2 * 16
+        let p = 32 + g / 8 * 32 + h
+        let plane = (g / 2).to_u8()
+        let shift = plane % 4 * 2
+        for i in 0..16 {
+            let low = (src[p + i] >> shift) & 3
+            let high = (src[h + i] >> plane) & 1
+            dst[g * 16 + i] = scale * ((low | (high << 2)).to_f32() - 4.0)
+        }
+    }
+}
+
+// Q4_K and Q5_K share a packed table of eight 6-bit scale/minimum pairs.
+// Q5_K inserts a fifth bit plane immediately before the low nibbles.
+priv fn quant_q45(src: [u8], mut dst: [f32], five: bool) {
+    let d = quant_half(src, 0)
+    let m = quant_half(src, 2)
+    let low_start: u64 = if five { 48 } else { 16 }
+    for g in 0..8 {
+        let (s, b) = if g < 4 {
+            (src[4 + g] & 63, src[8 + g] & 63)
+        } else {
+            let packed = src[8 + g]
+            ((packed & 15) | ((src[g] >> 6) << 4), (packed >> 4) | ((src[4 + g] >> 6) << 4))
+        }
+        let scale = d * s.to_f32()
+        let bias = m * b.to_f32()
+        let p = low_start + g / 2 * 32
+        let shift = (g % 2 * 4).to_u8()
+        for i in 0..32 {
+            let q = (src[p + i] >> shift) & 15
+            if five { q |= ((src[16 + i] >> g.to_u8()) & 1) << 4 }
+            dst[g * 32 + i] = scale * q.to_f32() - bias
+        }
+    }
+}
+
+priv fn quant_q6(src: [u8], mut dst: [f32]) {
+    let d = quant_half(src, 208)
+    for g in 0..16 {
+        let scale = d * src[192 + g].to_i8().to_f32()
+        let low = g / 8 * 64 + g % 4 * 16
+        let high = 128 + g / 8 * 32 + g % 2 * 16
+        let shift_low = (g / 4 % 2 * 4).to_u8()
+        let shift_high = (g / 2 % 4 * 2).to_u8()
+        for i in 0..16 {
+            let lo = (src[low + i] >> shift_low) & 15
+            let hi = (src[high + i] >> shift_high) & 3
+            dst[g * 16 + i] = scale * ((lo | (hi << 4)).to_f32() - 32.0)
+        }
+    }
+}
+
+/// Expand complete blocks, with no implicit row padding.
+pub fn unpack(kind: u64, src: [u8], mut dst: [f32]) fails { Fault } {
+    let layout = quant_layout(kind)?
+    let n = dst.len()
+    let blocks = n / layout.elements
+    if n % layout.elements != 0 || src.len() % layout.bytes != 0 || src.len() / layout.bytes != blocks {
+        fail .Model("GGML type $kind: ${src.len()} bytes do not encode $n elements")
+    }
+    match kind {
+        0 => for i in 0..n { dst[i] = std.f32.from_bits(src.load_u32_le(i * 4)) }
+        1 => for i in 0..n { dst[i] = quant_half(src, i * 2) }
+        30 => for i in 0..n { dst[i] = std.f32.from_bits(src.load_u16_le(i * 2).to_u32() << 16) }
+        8 => for b in 0..blocks {
+            let d = quant_half(src, b * 34)
+            for i in 0..32 { dst[b * 32 + i] = d * src[b * 34 + 2 + i].to_i8().to_f32() }
+        }
+        _ => std.slice.chunks_mut_each(mut dst, 256) { b, mut out =>
+            let start = b * layout.bytes
+            let data = src[start..start + layout.bytes]
+            match kind {
+                10 => quant_q2(data, mut out)
+                11 => quant_q3(data, mut out)
+                12 | 13 => quant_q45(data, mut out, kind == 13)
+                _ => quant_q6(data, mut out)
+            }
+        }
+    }
+}
