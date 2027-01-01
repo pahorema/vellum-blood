@@ -215,10 +215,16 @@ pub fn predict(mut gpu: Gpu, w: Weights, ctx: Context, refs: [Latent], target: L
         prefix: layout.prefix
         active_prefix
     }
-    for layer in 0..DIT_LAYERS {
-        dit_progress(layer, cache, file, "")?
-        with_prefetch(w, layer + 1, false) {
-            dit_block(mut gpu, w, layer, mut hidden, pass, mut cache, file)?
+    // A full-head pass has at most 24,576 joint tokens. Beyond that budget
+    // keep the head/MLP slicing path; LoRA likewise needs the FP32 operands.
+    if pass.heads == DIT_HEADS && w.adapters.is_empty() {
+        bank_denoise(mut gpu, w, mut hidden, pass, mut cache, file)?
+    } else {
+        for layer in 0..DIT_LAYERS {
+            dit_progress(layer, cache, file, "")?
+            with_prefetch(w, layer + 1, false) {
+                dit_block(mut gpu, w, layer, mut hidden, pass, mut cache, file)?
+            }
         }
     }
     let rows = hidden.view_of()[active_prefix * DIT_WIDTH..]

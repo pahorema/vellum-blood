@@ -1,0 +1,60 @@
+namespace studio
+
+// Keep the prefix layout identical to the streaming/head-sliced implementation:
+// per layer a complete K block immediately followed by a complete V block.
+priv fn bank_prefix(mem: Banks, layer: u64, prefix: u64, mut cache: PrefixCache, file: Option<std.os.Fd>)
+    needs { Vk, std.sys.Fs } {
+    let size = prefix * 8192
+    let k = mem.second.address
+    let v = k + mem.keys * 8192
+    if cache.state is .Ready {
+        dit_cache_layer(cache, layer, 2 * size) { bytes =>
+            let _ = Vk.upload(k, bytes[..size])
+            let _ = Vk.upload(v, bytes[size..])
+        }
+    } else if cache.state is .Collect {
+        let bytes = Vec.zeroed_u8(size * 2)
+        let _ = Vk.download_bytes(mut bytes.slice_mut(0, size), k, size)
+        let _ = Vk.download_bytes(mut bytes.slice_mut(size, 2 * size), v, size)
+        dit_store_layer(mut cache, file, move bytes)
+    }
+}
+
+priv fn bank_block(mut gpu: Gpu, w: Weights, mem: Banks, pass: DitPass, layer: u64, mut cache: PrefixCache, file: Option<std.os.Fd>)
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let base = "transformer_blocks.$layer"
+    let attn = "${base}.attn"
+    let mlp = "${base}.img_mlp"
+    let m = mem.rows
+    let head_skip = mem.keys - m
+    let active = pass.active_prefix
+    bank_norm(mut gpu, mem, active, if layer == 0 { 0 } else { 2 })?
+    bank_project(mut gpu, w, "${attn}.to_q.weight", mem.packed, mem.first, m, DIT_WIDTH, DIT_WIDTH)?
+    bank_head(mut gpu, mem, dit_gamma(w, "${attn}.norm_q", DIT_DIM)?, 2 * mem.keys)?
+    bank_project(mut gpu, w, "${attn}.to_k.weight", mem.packed, mem.first, m, DIT_WIDTH, DIT_WIDTH)?
+    bank_head(mut gpu, mem, dit_gamma(w, "${attn}.norm_k", DIT_DIM)?, head_skip)?
+    bank_project(mut gpu, w, "${attn}.to_v.weight", mem.packed, mem.first, m, DIT_WIDTH, DIT_WIDTH)?
+    bank_head(mut gpu, mem, [], mem.keys + head_skip)?
+    bank_prefix(mem, layer, pass.prefix, mut cache, file)
+    bank_attention(mut gpu, mem, pass.limits)?
+    bank_activate(mut gpu, mem, false)?
+    bank_project(mut gpu, w, "${attn}.to_out.0.weight", mem.packed, mem.first, m, DIT_WIDTH, DIT_WIDTH)?
+    bank_norm(mut gpu, mem, active, 1)?
+    bank_project(mut gpu, w, "${mlp}.gate_layer.weight", mem.packed, mem.first, m, DIT_WIDTH, DIT_FF)?
+    bank_project(mut gpu, w, "${mlp}.proj.weight", mem.packed, mem.second, m, DIT_WIDTH, DIT_FF)?
+    bank_activate(mut gpu, mem, true)?
+    bank_project(mut gpu, w, "${mlp}.out.weight", mem.packed, mem.first, m, DIT_FF, DIT_WIDTH)?
+}
+
+priv fn bank_denoise(mut gpu: Gpu, w: Weights, mut hidden: [f32], pass: DitPass,
+    mut cache: PrefixCache, file: Option<std.os.Fd>) needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let mem = open_banks(mut gpu, hidden, pass)?
+    for layer in 0..DIT_LAYERS {
+        dit_progress(layer, cache, file, "")?
+        with_prefetch(w, layer + 1, false) {
+            bank_block(mut gpu, w, mem, pass, layer, mut cache, file)?
+        }
+    }
+    bank_norm(mut gpu, mem, pass.active_prefix, 3)?
+    let _ = Vk.download(mut hidden, mem.hidden.address, mem.hidden.range)
+}

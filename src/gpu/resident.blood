@@ -1,0 +1,157 @@
+namespace studio
+
+// A value snapshot of the buffers owned by Gpu, borrowed for the duration
+// of the denoiser. No calls that resize these slots may interleave with it.
+priv struct Banks {
+    hidden: VkSlot
+    first: VkSlot
+    second: VkSlot
+    packed: VkSlot
+    modulation: VkSlot
+    phase: VkSlot
+    gamma: VkSlot
+    rows: u64
+    keys: u64
+}
+
+priv fn vk_region(slot: VkSlot, offset: u64, size: u64) -> VkSlot {
+    assert offset <= slot.range && size > 0 && size <= slot.range - offset
+    VkSlot { buffer: slot.buffer, memory: slot.memory, address: slot.address + offset,
+        range: size, offset: slot.offset + offset, capacity: size }
+}
+
+// The live ranges do not overlap: Q/K/V -> attention -> MLP. Recycle the
+// channel banks as the two expanded MLP branches; keep the residual in FP32.
+priv fn open_banks(mut gpu: Gpu, hidden: [f32], pass: DitPass) -> Banks needs { Vk, std.Unsafe } fails { Fault } {
+    let rows = hidden.len() / DIT_WIDTH
+    let keys = rows + pass.prefix - pass.active_prefix
+    let d = gpu.device
+    let coherent = gpu.coherent
+    let cached = gpu.cached
+    let limit = gpu.limit
+    let row = DIT_WIDTH * 4
+    let expanded = rows * row * 3
+    let channels = (2 * keys + rows) * (row / 2)
+    let packed = blocks(keys, 16) * 16 * (row / 2) * 3
+    let second = std.num.max(expanded, channels)
+    if std.num.max(second, packed) > limit { fail .Device("Resident working set exceeds storage range") }
+    vk_slot(mut gpu.output, d, coherent, cached, limit, rows * row)?
+    vk_slot(mut gpu.a, d, coherent, cached, limit, expanded)?
+    vk_slot(mut gpu.c, d, coherent, cached, limit, second)?
+    vk_slot(mut gpu.packed, d, coherent, cached, limit, packed)?
+    vk_slot(mut gpu.filter, d, coherent, cached, limit, 2 * DIT_FF * DIT_WIDTH)?
+    let mods = pass.condition.blocks.len() * 4
+    let phases = pass.phases.len() * 4
+    vk_slot(mut gpu.constants, d, coherent, cached, limit, mods + phases + 512)?
+    let modulation = vk_region(gpu.constants, 0, mods)
+    let phase = vk_region(gpu.constants, mods, phases)
+    let gamma = vk_region(gpu.constants, mods + phases, 512)
+    vk_upload(gpu.output, hidden)
+    vk_upload(modulation, pass.condition.blocks)
+    vk_upload(phase, pass.phases)
+    Banks { hidden: gpu.output, first: gpu.a, second: gpu.c, packed: gpu.packed, modulation, phase, gamma, rows, keys }
+}
+
+priv fn bound_dispatch(mut g: Gpu, pipeline: u64, params: [u32], grid: VkGrid,
+    a: VkSlot, b: VkSlot, c: VkSlot, dst: VkSlot) needs { Vk, std.Unsafe } fails { Fault } {
+    vk_check_grid(g.grid, grid)?
+    vk_bindings(g, g.set, a, b, c, dst)
+    vk_submit(mut g, pipeline, grid, params, 0, VkGrid {})?
+}
+
+// Pack only the weight. The activation is already a BF16 fragment array;
+// it is shared by Q/K/V and by both expansion projections respectively.
+priv fn bank_project(mut g: Gpu, w: Weights, name: str, a: VkSlot, dst: VkSlot, m: u64, k: u64, n: u64)
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    check_cancel(mut g)?
+    let t = weights_find(w, name)?
+    if t.shape.len() != 2 || t.shape[0] != n || t.shape[1] != k { fail .Model("$name: expected [$n, $k]") }
+    let b = weights_data(w, t)
+    let key = "pack-${t.kind}"
+    let pack = if g.pipelines.lookup(key) is .Some(p) { p } else { vk_pipeline(mut g, key, pack_program(t.kind, false, false))? }
+    let product = if g.pipelines.lookup("dense-banks") is .Some(p) { p } else { vk_pipeline(mut g, "dense-banks", dense_program(true))? }
+    let nb = n * k / 8
+    let params: [u32; 11] = [m.to_u32(), n.to_u32(), k.to_u32(), 0, nb.to_u32(), 0, 0, 0, 1, 0, 0]
+    let grid = dense_grid(m, n)
+    let pre = VkGrid { x: blocks(nb, 128) }
+    vk_check_grid(g.grid, grid)?
+    vk_check_grid(g.grid, pre)?
+    let d = g.device
+    let coherent = g.coherent
+    let cached = g.cached
+    let limit = g.limit
+    vk_slot(mut g.b, d, coherent, cached, limit, b.len())?
+    let _ = Vk.upload(g.b.address, b)
+    vk_bindings(g, g.prepare_set, a, g.b, g.constants, g.filter)
+    vk_bindings(g, g.set, a, g.filter, g.constants, dst)
+    vk_submit(mut g, product, grid, params, pack, pre)?
+}
+
+// Pack the output of attention or the fused SwiGLU activation. No weights
+// are touched here; the same packing layout is used by ordinary projections.
+priv fn bank_activate(mut g: Gpu, mem: Banks, gated: bool) needs { Vk, std.Unsafe } fails { Fault } {
+    let key = if gated { "pack-ff" } else { "pack-activation" }
+    let pipe = if g.pipelines.lookup(key) is .Some(p) { p } else { vk_pipeline(mut g, key, pack_program(255, false, gated))? }
+    let width = if gated { DIT_FF } else { DIT_WIDTH }
+    let na = blocks(mem.rows, 16) * width * 2
+    let params: [u32; 11] = [mem.rows.to_u32(), 0, width.to_u32(), na.to_u32(), 0, 0, 0, 0, 1, 0, 0]
+    bound_dispatch(mut g, pipe, params, VkGrid { x: blocks(na, 128) }, mem.first, mem.gamma, mem.second, mem.packed)?
+}
+
+// stage 0: first norm. 1: attention residual then MLP norm. 2: MLP
+// residual then next attention norm. 3: final MLP residual, no more packing.
+priv fn bank_norm(mut g: Gpu, mem: Banks, prefix: u64, stage: u32) needs { Vk, std.Unsafe } fails { Fault } {
+    let pipe = if g.pipelines.lookup("residual") is .Some(p) { p } else { vk_pipeline(mut g, "residual", residual_program())? }
+    let params: [u32; 2] = [prefix.to_u32(), stage]
+    bound_dispatch(mut g, pipe, params, VkGrid { x: mem.rows }, mem.hidden, mem.first, mem.modulation, mem.packed)?
+}
+
+priv fn bank_head(mut g: Gpu, mem: Banks, gamma: [f32], start: u64) needs { Vk, std.Unsafe } fails { Fault } {
+    let pipe = if g.pipelines.lookup("rotary") is .Some(p) { p } else { vk_pipeline(mut g, "rotary", head_program())? }
+    let plain: u32 = if gamma.is_empty() { 1 } else { 0 }
+    if plain == 0 { vk_upload(mem.gamma, gamma) }
+    let row = DIT_WIDTH * 2
+    let out = vk_region(mem.second, start * row, mem.rows * row)
+    bound_dispatch(mut g, pipe, [plain], VkGrid { x: mem.rows }, mem.first, mem.gamma, mem.phase, out)?
+}
+
+priv fn bank_attention(mut g: Gpu, mem: Banks, limits: [u32]) needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let pack = if g.pipelines.lookup("fragments") is .Some(p) { p } else { vk_pipeline(mut g, "fragments", fragment_program())? }
+    let n = mem.keys
+    let h = DIT_HEADS
+    let pitch = 8 * 32 * h
+    let ksize = blocks(n, 16) * pitch
+    let scale = std.f32.to_bits(1.0 / std.f32.sqrt(128.0))
+    // Bound a queue submission even for 2K+ references. K and V remain
+    // packed while each new Q strip writes only the scratch tail.
+    let max_rows = std.num.max<u64>(64, 80000000000 / (DIT_WIDTH * n) / 64 * 64)
+    let at: u64 = 0
+    while at < mem.rows {
+        check_cancel(mut g)?
+        let first = if limits.is_empty() { n } else { limits[at].to_u64() }
+        let causal = !limits.is_empty() && at + 1 < mem.rows && limits[at + 1].to_u64() == first + 1
+        let delta: u64 = if causal { 1 } else { 0 }
+        let bound = std.num.min(mem.rows, at + max_rows)
+        let stop = if limits.is_empty() { bound } else { at + 1 }
+        while stop < bound && limits[stop].to_u64() == first + (stop - at) * delta { stop += 1 }
+        let m = stop - at
+        let qsize = blocks(m, 16) * pitch
+        let total = if at == 0 { qsize + 2 * ksize } else { qsize }
+        let full = !causal && first == n
+        let key = if full { "flash128" } else { "flash-128" }
+        let pipe = if g.pipelines.lookup(key) is .Some(p) { p } else {
+            let source = if full { flash128_program() } else { attention_program(128) }
+            vk_pipeline(mut g, key, source)?
+        }
+        let params: [u32; 11] = [m.to_u32(), n.to_u32(), 32, 32, first.to_u32(), delta.to_u32(), scale, 128, qsize.to_u32(), ksize.to_u32(), at.to_u32()]
+        let grid = if full { flash128_grid(m, h) } else { VkGrid { x: blocks(m, 64), y: h } }
+        let pre = VkGrid { x: blocks(total, 128) }
+        vk_check_grid(g.grid, grid)?
+        vk_check_grid(g.grid, pre)?
+        let out = vk_region(mem.first, at * 16384, m * 16384)
+        vk_bindings(g, g.prepare_set, mem.second, mem.gamma, mem.gamma, mem.packed)
+        vk_bindings(g, g.set, mem.gamma, mem.packed, mem.gamma, out)
+        vk_submit(mut g, pipe, grid, params, pack, pre)?
+        at = stop
+    }
+}
