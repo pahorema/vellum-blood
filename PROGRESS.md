@@ -40,6 +40,20 @@ Visual runs used Q4_K_M for both variants with shared official Turbo encoder and
 
 #### M5 Pro optimization pass
 
+**Same 2048×2048 Turbo render: 386.56 → 148.69 s (2.60×, 61.5% less time).** Seed 42, Q4_K_M, eight checkpoint sigmas, prefix cache enabled, same 58-token prompt embedding file. Only the output path was changed. One full run per build, timed from request processing through PNG save; not a cold text-to-image or thermal endurance benchmark.
+
+| Stage | Original | Optimized |
+| --- | ---: | ---: |
+| Conditioning (read saved embeddings; no TE pass) | 2.95 ms | 0.45 ms |
+| DiT, eight steps | 375.30 s | 141.58 s |
+| Mean DiT step | 46.91 s | 17.70 s |
+| VAE decode and PNG export | 11.25 s | 7.11 s |
+
+The original run that **created** those embeddings took 7.38 s for prompt conditioning, not included in either 2K timing. No reference images were encoded. The optimized worker took 148.75 s wall time including startup and peaked at 10.96 GiB process RSS. All 1,048,576 latent values and every output channel matched. Both files were byte-identical to their respective baselines:
+
+- PNG SHA-256: `2cc4ede5e7629dcc3cf95cc2d801bcb108e48c236c4ea7ca4aaf4d51fcd37532`
+- Packed latent Safetensors SHA-256: `fcff79f584b1aaab5eaecb1430446d79ec7363a50ceb7122b42b104e36ed4768`
+
 `build/vellum --bench-dit weights/Qwen-Image-2.1-Turbo-GGUF/qwen-image-2.1-turbo-Q4_K_M.gguf` measured 534.89 ms per full 16,442-token block (534.22–536.74 ms), or 21.66 effective TFLOP/s counting the dense products and the two attention products. This includes weight uploads and fences on a warm device. It is not a whole-image estimate.
 
 | Isolated operation | Before | After |
