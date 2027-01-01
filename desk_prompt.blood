@@ -1,0 +1,226 @@
+namespace studio
+
+// ui.View.field is a single-line control. This pane uses the toolkit document's
+// grapheme-aware editing and undo, with a soft-wrapped, scrollable projection.
+priv struct DeskPrompt {
+    doc: ui.doc.Document = ui.doc.Document.new("", ui.doc.HistoryLimit { edits: 256 })
+    selection: ui.doc.Selection = ui.doc.Selection {}
+    preedit: str = ""
+    focus: bool = false
+    dragging: bool = false
+    first: u64 = 0
+    manual: bool = false
+}
+
+@derive(Copy)
+priv struct DeskLine { start: u64, end: u64 }
+
+@derive(Copy)
+priv struct DeskGrid { cols: u64, rows: u64, cell: f32 }
+
+priv fn desk_wrap(s: str, cols: u64) -> Vec<DeskLine> {
+    let lines: Vec<DeskLine> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let word: u64 = 0
+    let width: u64 = 0
+    while at < s.len() {
+        let next = std.text.next_grapheme(s, at)
+        if s.byte(at) == '\n' || s.byte(at) == '\r' {
+            lines.push(DeskLine { start, end: at })
+            at = next
+            start = at
+            word = start
+            width = 0
+            continue
+        }
+        let w = std.text.grapheme_width(s[at..next])
+        if width + w > cols && at > start {
+            let end = if word > start { word } else { at }
+            lines.push(DeskLine { start, end })
+            start = end
+            at = end
+            width = 0
+            continue
+        }
+        width += w
+        if s.byte(at) == ' ' { word = next }
+        at = next
+    }
+    lines.push(DeskLine { start, end: s.len() })
+    move lines
+}
+
+priv fn desk_caret_line(lines: [DeskLine], caret: u64) -> u64 {
+    for i in 1..lines.len() {
+        if lines[i].start > caret { return i - 1 }
+    }
+    lines.len() - 1
+}
+
+priv fn desk_scroll_top(p: DeskPrompt, lines: [DeskLine], rows: u64) -> u64 {
+    if lines.len() <= rows { return 0 }
+    let first = std.num.min(lines.len() - rows, p.first)
+    if p.manual { return first }
+    let i = desk_caret_line(lines, p.selection.caret)
+    if i < first { i } else if i >= first + rows { i + 1 - rows } else { first }
+}
+
+priv fn desk_hit(s: str, line: DeskLine, col: u64) -> u64 {
+    let offset = line.start
+    let w: u64 = 0
+    while offset < line.end {
+        let next = std.text.next_grapheme(s, offset)
+        let cw = std.text.grapheme_width(s[offset..next])
+        if w + cw > col { return offset }
+        w += cw
+        offset = next
+    }
+    line.end
+}
+
+priv fn desk_select(mut p: DeskPrompt, at: u64, extend: bool) {
+    p.selection.caret = at
+    if !extend { p.selection.anchor = at }
+    p.manual = false
+}
+
+priv fn desk_apply(mut p: DeskPrompt, move edit: ui.doc.Edit) {
+    let rev = p.doc.rev()
+    if p.doc.apply(rev, edit) is .Some(delta) {
+        let caret = ui.doc.boundary(p.doc.text(), delta.at + delta.inserted_len, .After)
+        desk_select(mut p, caret, false)
+    }
+    p.preedit = ""
+}
+
+priv fn desk_insert(mut p: DeskPrompt, move text: str) {
+    let selection = p.selection
+    desk_apply(mut p, .Replace { selection, text: move text })
+}
+
+priv fn desk_append(mut p: DeskPrompt, text: str) {
+    let len = p.doc.len()
+    desk_select(mut p, len, false)
+    desk_insert(mut p, if len == 0 { text.clone() } else { "\n$text" })
+}
+
+priv fn desk_word(s: str, pos: u64, left: bool, word: bool) -> u64 {
+    let at = pos
+    if left {
+        if at == 0 { return 0 }
+        at = std.text.prev_grapheme(s, at)
+        if word {
+            while at > 0 && s.byte(at) <= 32 { at = std.text.prev_grapheme(s, at) }
+            while at > 0 && s.byte(at - 1) > 32 { at = std.text.prev_grapheme(s, at) }
+        }
+    } else {
+        if at == s.len() { return at }
+        at = std.text.next_grapheme(s, at)
+        if word {
+            while at < s.len() && s.byte(at) > 32 { at = std.text.next_grapheme(s, at) }
+            while at < s.len() && s.byte(at) <= 32 { at = std.text.next_grapheme(s, at) }
+        }
+    }
+    at
+}
+
+priv fn desk_prompt_key(mut p: DeskPrompt, key: ui.KeyIn, mods: ui.Mods, grid: DeskGrid, host: u64) needs { ui.WindowHost } {
+    let sel = p.selection
+    let cmd = mods.ctrl || mods.cmd
+    match key {
+        .Enter => desk_insert(mut p, "\n")
+        .Space => desk_insert(mut p, " ")
+        .Char(ch) if cmd => {
+            match ch {
+                'a' => {
+                    p.selection = ui.doc.Selection { caret: p.doc.len() }
+                    p.manual = false
+                }
+                'v' => if ui.engine.host_clipboard_read(host) is .Some(s) { desk_insert(mut p, move s) }
+                'x' | 'c' => {
+                    if !sel.is_empty() && ui.engine.host_clipboard_write(host, p.doc.text()[sel.start()..sel.end()]) && ch == 'x' {
+                        desk_insert(mut p, "")
+                    }
+                }
+                'z' => desk_apply(mut p, if mods.shift { .Redo } else { .Undo })
+                'y' => desk_apply(mut p, .Redo)
+                _ => {}
+            }
+        }
+        .Backspace | .Delete => {
+            if sel.is_empty() { p.selection.anchor = desk_word(p.doc.text(), sel.caret, key == .Backspace, cmd) }
+            desk_insert(mut p, "")
+        }
+        .Left | .Right => {
+            let left = key == .Left
+            let at = if !mods.shift && !sel.is_empty() {
+                if left { sel.start() } else { sel.end() }
+            } else { desk_word(p.doc.text(), sel.caret, left, cmd) }
+            desk_select(mut p, at, mods.shift)
+        }
+        .Up | .Down | .Home | .End | .PageUp | .PageDown => {
+            let lines = desk_wrap(p.doc.text(), grid.cols)
+            let i = desk_caret_line(lines, sel.caret)
+            let line = lines[i]
+            let at = if key == .Home { if cmd { 0 } else { line.start } }
+            else if key == .End { if cmd { p.doc.len() } else { line.end } }
+            else {
+                let col = std.text.str_width_range(p.doc.text(), line.start, sel.caret)
+                let d: u64 = if key is .PageUp | .PageDown { grid.rows } else { 1 }
+                let j = if key is .Up | .PageUp { i - std.num.min(i, d) } else { std.num.min(lines.len() - 1, i + d) }
+                desk_hit(p.doc.text(), lines[j], col)
+            }
+            desk_select(mut p, at, mods.shift)
+        }
+        _ => {}
+    }
+}
+
+priv fn desk_prompt_pointer(mut p: DeskPrompt, e: ui.InputEvent, g: DeskGrid) {
+    let lines = desk_wrap(p.doc.text(), g.cols)
+    let first = desk_scroll_top(p, lines, g.rows)
+    if e.kind is .Wheel { dy, .. } {
+        if lines.len() <= g.rows { return }
+        let step = std.num.max(1, (dy.abs() / 20.0).to_u64())
+        p.first = if dy > 0.0 { std.num.min(first + step, lines.len() - g.rows) } else { first - std.num.min(step, first) }
+        p.manual = true
+        return
+    }
+    let row = std.num.min(lines.len() - 1, first + std.num.max(0.0, (e.y - 10.0) / 20.0).to_u64())
+    let col = std.num.max(0.0, (e.x - 12.0) / g.cell + 0.5).to_u64()
+    let hit = desk_hit(p.doc.text(), lines[row], col)
+    if e.kind is .Down { clicks, .. } {
+        p.dragging = true
+        p.focus = true
+        if clicks > 1 {
+            p.manual = false
+            p.selection = if clicks >= 3 { ui.doc.Selection { anchor: lines[row].start, caret: lines[row].end } }
+            else { ui.doc.Selection { anchor: desk_word(p.doc.text(), hit, true, true), caret: desk_word(p.doc.text(), hit, false, true) } }
+            return
+        }
+    }
+    desk_select(mut p, hit, e.mods.shift || e.kind is .Move)
+}
+
+priv fn desk_prompt_input(mut p: DeskPrompt, move e: ui.InputEvent, grid: DeskGrid, host: u64) needs { ui.WindowHost } {
+    if e.kind is .Down { .. } | .Move | .Wheel { .. } {
+        desk_prompt_pointer(mut p, e, grid)
+    } else {
+        let ui.InputEvent { kind, mods, .. } = move e
+        match move kind {
+            .Focus => p.focus = true
+            .Blur => {
+                p.focus = false
+                p.dragging = false
+                p.preedit = ""
+            }
+            .Cancel | .Up { .. } => p.dragging = false
+            .Key { key, .. } => desk_prompt_key(mut p, key, mods, grid, host)
+            .Text(text) => desk_insert(mut p, move text)
+            .Composing { text, .. } => p.preedit = move text
+            _ => {}
+        }
+    }
+    if !p.manual { p.first = desk_scroll_top(p, desk_wrap(p.doc.text(), grid.cols), grid.rows) }
+}

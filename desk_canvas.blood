@@ -1,0 +1,217 @@
+namespace studio
+
+// Geometry lives in source pixels, independent of the window, monitor scale or preview size.
+@derive(Copy, Eq, std.Json)
+priv enum DeskTool { Paint, Circle, Mask }
+
+@derive(Copy, Eq, std.Json)
+priv enum DeskInk { Red, Blue, Gold, Green }
+
+@derive(Copy, std.Json)
+priv struct DeskPoint { x: f32, y: f32 }
+
+priv fn desk_rgb(ink: DeskInk) -> u32 {
+    match ink {
+        .Red => 0xff303c
+        .Blue => 0x3461ff
+        .Gold => 0xffd12f
+        .Green => 0x28dc59
+    }
+}
+
+priv fn desk_color_name(ink: DeskInk) -> str {
+    match ink {
+        .Red => "red"
+        .Blue => "blue"
+        .Gold => "yellow"
+        .Green => "green"
+    }
+}
+
+@derive(std.Json)
+priv struct DeskStroke {
+    tool: DeskTool
+    ink: DeskInk
+    width: f32
+    points: Vec<DeskPoint>
+}
+
+@derive(std.Json)
+priv struct DeskSketch {
+    marks: Vec<DeskStroke> = []
+    depth: u64 = 0
+    tracking: bool = false
+}
+
+priv struct DeskPhoto {
+    path: str = ""
+    width: u64 = 0
+    height: u64 = 0
+    texture: ui.ImageId = ui.ImageId.none()
+}
+
+priv struct DeskRef {
+    image: DeskPhoto
+    sketch: DeskSketch = DeskSketch {}
+    mask: DeskPhoto = DeskPhoto {}
+}
+
+priv fn desk_has_layer(ref: DeskRef, mask: bool) -> bool {
+    if mask && !ref.mask.path.is_empty() { return true }
+    for i in 0..ref.sketch.depth {
+        if (ref.sketch.marks[i].tool == .Mask) == mask { return true }
+    }
+    false
+}
+
+priv fn desk_slots(refs: [DeskRef]) -> u64 {
+    let n = refs.len()
+    for ref in refs {
+        if desk_has_layer(ref, true) { n += 1 }
+    }
+    n
+}
+
+priv fn desk_dist2(a: DeskPoint, b: DeskPoint) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+priv fn desk_drag(mut ref: DeskRef, tool: DeskTool, ink: DeskInk, size: f32, e: ui.DragEvent) {
+    let width = ref.image.width.to_f32()
+    let height = ref.image.height.to_f32()
+    let p = DeskPoint {
+        x: std.num.clamp((e.x - e.rect.x) / e.rect.w, 0.0, 1.0) * width
+        y: std.num.clamp((e.y - e.rect.y) / e.rect.h, 0.0, 1.0) * height
+    }
+    match e.kind {
+        .Start => {
+            while ref.sketch.marks.len() > ref.sketch.depth { let _ = ref.sketch.marks.pop() ?? return }
+            let thickness = std.num.max(1.0, size * std.num.min(width, height) / 1024.0)
+            ref.sketch.marks.push(DeskStroke { tool, ink, width: thickness, points: [p] })
+            ref.sketch.depth += 1
+            ref.sketch.tracking = true
+        }
+        .Cancel => {
+            if ref.sketch.tracking {
+                ref.sketch.depth -= 1
+                ref.sketch.tracking = false
+                let _ = ref.sketch.marks.pop() ?? return
+            }
+        }
+        .Move | .End => {
+            if !ref.sketch.tracking { return }
+            let i = ref.sketch.depth - 1
+            let n = ref.sketch.marks[i].points.len()
+            if ref.sketch.marks[i].tool == .Circle && n == 2 {
+                ref.sketch.marks[i].points[1] = p
+            } else if desk_dist2(p, ref.sketch.marks[i].points[n - 1]) >= 0.25 {
+                ref.sketch.marks[i].points.push(p)
+            }
+            if e.kind == .End { ref.sketch.tracking = false }
+        }
+    }
+}
+
+priv fn desk_black_mask(w: u64, h: u64) -> Pixels {
+    let rgba = Vec.filled<u8>(w * h * 4, 0)
+    for i in 0..w * h { rgba[i * 4 + 3] = 255 }
+    Pixels { width: w, height: h, rgba: move rgba }
+}
+
+// A transparent cutout uses alpha as coverage. An opaque image is a luminance mask.
+priv fn desk_convert_mask(mut p: Pixels, preview: bool) {
+    let n = p.width * p.height
+    let alpha = false
+    for i in 0..n {
+        if p.rgba[i * 4 + 3] != 255 {
+            alpha = true
+            break
+        }
+    }
+    for i in 0..n {
+        let at = i * 4
+        let level = if alpha { p.rgba[at + 3] } else {
+            ((54 * p.rgba[at].to_u32() + 183 * p.rgba[at + 1].to_u32() + 19 * p.rgba[at + 2].to_u32() + 128) / 256).to_u8()
+        }
+        if preview {
+            p.rgba[at] = 16
+            p.rgba[at + 1] = 235
+            p.rgba[at + 2] = 221
+            p.rgba[at + 3] = level / 2
+        } else {
+            p.rgba[at] = level
+            p.rgba[at + 1] = level
+            p.rgba[at + 2] = level
+            p.rgba[at + 3] = 255
+        }
+    }
+}
+
+// Pixel-center distance to a closed line segment (round caps), or to a ring, in the
+// smallest enclosing rectangle. Use squared distances to keep the inner loop cheap.
+priv fn desk_raster_segment(mut pixels: Pixels, a: DeskPoint, b: DeskPoint, m: DeskStroke) {
+    let ring = m.tool == .Circle
+    let len2 = desk_dist2(a, b)
+    let inv = if len2 == 0.0 { 0.0 } else { 1.0 / len2 }
+    let radius = if ring { std.f32.sqrt(len2) } else { 0.0 }
+    let outer = radius + m.width * 0.5
+    let inner = std.num.max(0.0, radius - m.width * 0.5)
+    let end = if ring { a } else { b }
+    let x0 = std.num.max(0.0, std.num.min(a.x, end.x) - outer).to_u64()
+    let y0 = std.num.max(0.0, std.num.min(a.y, end.y) - outer).to_u64()
+    let x1 = std.num.min(pixels.width, (std.num.max(a.x, end.x) + outer + 1.0).to_u64())
+    let y1 = std.num.min(pixels.height, (std.num.max(a.y, end.y) + outer + 1.0).to_u64())
+    let color: u32 = if m.tool == .Mask { 0xffffff } else { desk_rgb(m.ink) }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    for y in y0..y1 {
+        let yy = y.to_f32() + 0.5 - a.y
+        for x in x0..x1 {
+            let xx = x.to_f32() + 0.5 - a.x
+            let t = if ring { 0.0 } else { std.num.clamp((xx * dx + yy * dy) * inv, 0.0, 1.0) }
+            let u = xx - t * dx
+            let v = yy - t * dy
+            let d2 = u * u + v * v
+            if d2 > outer * outer || d2 < inner * inner { continue }
+            let k = (y * pixels.width + x) * 4
+            pixels.rgba[k] = (color >> 16).to_u8()
+            pixels.rgba[k + 1] = ((color >> 8) & 255).to_u8()
+            pixels.rgba[k + 2] = (color & 255).to_u8()
+            pixels.rgba[k + 3] = 255
+        }
+    }
+}
+
+priv fn desk_raster(mut p: Pixels, sketch: DeskSketch, mask: bool) {
+    for i in 0..sketch.depth {
+        let m: view DeskStroke = sketch.marks[i]
+        if (m.tool == .Mask) != mask { continue }
+        if m.points.len() == 1 { desk_raster_segment(mut p, m.points[0], m.points[0], m) }
+        for k in 1..m.points.len() { desk_raster_segment(mut p, m.points[k - 1], m.points[k], m) }
+    }
+}
+
+priv fn desk_fit(w: f32, h: f32, avail_w: f32, avail_h: f32) -> ui.Size {
+    let scale = std.num.min(avail_w / w, avail_h / h)
+    ui.Size { w: w * scale, h: h * scale }
+}
+
+priv fn desk_guide(mut job: Job, ref: DeskRef, number: u64, mask_number: u64) {
+    if desk_has_layer(ref, false) {
+        job.prompt.push(" In image $number, use the ")
+        let colors: Vec<DeskInk> = []
+        for i in 0..ref.sketch.depth {
+            let m: view DeskStroke = ref.sketch.marks[i]
+            if m.tool == .Mask || colors.contains(m.ink) { continue }
+            if !colors.is_empty() { job.prompt.push(" and ") }
+            colors.push(m.ink)
+            job.prompt.push(desk_color_name(m.ink))
+        }
+        job.prompt.push(" annotations as edit guides. Remove all drawn marks in the final image and preserve unmarked regions.")
+    }
+    if desk_has_layer(ref, true) {
+        job.prompt.push(" Image $mask_number is a mask for image $number. Edit only the white mask region, preserve the black region unchanged, and do not render the mask itself.")
+    }
+}
