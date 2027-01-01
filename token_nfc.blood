@@ -1,0 +1,96 @@
+namespace studio
+
+@derive(Copy)
+priv struct TokenScalar {
+    code: u32
+    ccc: u8
+}
+
+priv fn token_combining(code: u32) -> u8 {
+    if code < 768 { return 0 }
+    let i = std.slice.binary_search_by(TOKEN_COMBINING, { row =>
+        if row.1 < code { .Less } else if row.0 > code { .Greater } else { .Equal }
+    }) ?? std.u64.MAX
+    if i == std.u64.MAX { 0 } else { TOKEN_COMBINING[i].2 }
+}
+
+// UAX #15: Hangul uses an arithmetic L/V/T decomposition, not UCD table entries.
+priv fn token_decompose(code: u32, mut units: Vec<TokenScalar>) {
+    if code >= 0xac00 && code < 0xac00 + 11172 {
+        let syllable = code - 0xac00
+        units.push(TokenScalar { code: 0x1100 + syllable / 588, ccc: 0 })
+        units.push(TokenScalar { code: 0x1161 + syllable % 588 / 28, ccc: 0 })
+        if syllable % 28 != 0 {
+            units.push(TokenScalar { code: 0x11a7 + syllable % 28, ccc: 0 })
+        }
+        return
+    }
+    if code >= 192 {
+        let i = std.slice.binary_search_by(TOKEN_DECOMPOSE, { row => row.0.cmp(code) }) ?? std.u64.MAX
+        if i != std.u64.MAX {
+            let row = TOKEN_DECOMPOSE[i]
+            token_decompose(row.1, mut units)
+            if row.2 != 0 { token_decompose(row.2, mut units) }
+            return
+        }
+    }
+    units.push(TokenScalar { code, ccc: token_combining(code) })
+}
+
+priv fn token_compose(a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a < 0x1100 + 19 && b >= 0x1161 && b < 0x1161 + 21 {
+        return 0xac00 + (a - 0x1100) * 588 + (b - 0x1161) * 28
+    }
+    if a >= 0xac00 && a < 0xac00 + 11172 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11a7 + 28 {
+        return a + (b - 0x11a7)
+    }
+    if b < 768 { return 0 }
+    let i = std.slice.binary_search_by(TOKEN_COMPOSE, { row =>
+        if row.0 == a { row.1.cmp(b) } else { row.0.cmp(a) }
+    }) ?? std.u64.MAX
+    if i == std.u64.MAX { 0 } else { TOKEN_COMPOSE[i].2 }
+}
+
+// Reuse both buffers across spans separated by added tokens. Non-starters are
+// ordered stably; a mark blocks only subsequent marks of the same or lower class.
+priv fn token_nfc(text: str, mut units: Vec<TokenScalar>, mut normalized: str) {
+    units.clear()
+    for code in text.chars() { token_decompose(code, mut units) }
+    let end: u64 = 0
+    while end < units.len() {
+        if units[end].ccc == 0 {
+            end += 1
+            continue
+        }
+        let begin = end
+        let ordered = true
+        end += 1
+        while end < units.len() && units[end].ccc != 0 {
+            if units[end].ccc < units[end - 1].ccc { ordered = false }
+            end += 1
+        }
+        if !ordered {
+            let marks = units.slice_mut(begin, end)
+            marks.sort_by({ a, b => a.ccc.cmp(b.ccc) })
+        }
+    }
+    let count: u64 = 0
+    let starter = std.u64.MAX
+    let last: u8 = 0
+    for i in 0..units.len() {
+        let unit = units[i]
+        if starter != std.u64.MAX && (last == 0 || last < unit.ccc) {
+            let composed = token_compose(units[starter].code, unit.code)
+            if composed != 0 {
+                units[starter].code = composed
+                continue
+            }
+        }
+        if unit.ccc == 0 { starter = count }
+        units[count] = unit
+        count += 1
+        last = unit.ccc
+    }
+    normalized.clear()
+    for i in 0..count { normalized.push_scalar(units[i].code) }
+}
