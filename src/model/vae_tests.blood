@@ -80,18 +80,51 @@ test "vae attention splits qkv by channel not spatial position" {
     assert v == value
 }
 
-test "vae residual addition repeats channel bias across parallel chunk boundaries" {
-    let width: u64 = 144
-    let n = 457 * width
+test "vae unit skip crosses parallel chunk boundaries" {
+    let n: u64 = 457 * 144
     let y = Vec.filled<f32>(n, 0.25)
     let residual = Vec.filled<f32>(n, 0.75)
-    let bias = Vec.filled<f32>(width, 0.5)
-    bias[143] = 4.0
     residual[n - 1] = -0.25
-    let offset = Vec.filled<f32>(width, 0.0)
-    offset[143] = -1.0
-    provide { std.tasks.PoolTasks } { vae_residual(mut y, residual, bias, offset) }
-    assert y[143] == 4.0
-    assert y[n - 2] == 1.5
-    assert y[n - 1] == 3.0
+    provide { std.tasks.PoolTasks } { vae_residual(mut y, residual) }
+    assert y[65535] == 1.0
+    assert y[n - 2] == 1.0
+    assert y[n - 1] == 0.0
+}
+
+test "vae device residual repeats both projected channel biases across workgroups" {
+    provide { std.Unsafe } {
+        provide { Vk } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let width: u64 = 144
+            let n = 457 * width
+            let y = Vec.filled<f32>(n, 0.25)
+            let residual = Vec.filled<f32>(n, 0.75)
+            let bias = Vec.filled<f32>(2 * width, 0.5)
+            bias[143] = 4.0
+            residual[n - 1] = -0.25
+            for i in width..2 * width { bias[i] = 0.0 }
+            bias[width + 143] = -1.0
+            let params: [u32; 3] = [(n / 4).to_u32(), 36, 1]
+            let d = gpu.device
+            let coherent = gpu.coherent
+            let cached = gpu.cached
+            let limit = gpu.limit
+            vk_slot(mut gpu.a, d, coherent, cached, limit, n * 4)?
+            vk_slot(mut gpu.b, d, coherent, cached, limit, bias.len() * 4)?
+            vk_slot(mut gpu.output, d, coherent, cached, limit, n * 4)?
+            let a = gpu.a
+            let b = gpu.b
+            let result = gpu.output
+            vk_upload(a, residual)
+            vk_upload(b, bias)
+            vk_upload(result, y)
+            let pipe = vk_pipeline(mut gpu, "vae-residual", vae_add_program())?
+            bound_dispatch(mut gpu, pipe, params, VkGrid { x: blocks(n / 4, 128) }, a, b, b, result)?
+            let _ = Vk.download(mut y, result.address, result.range)
+            assert y[143] == 4.0
+            assert y[n - 2] == 1.5
+            assert y[n - 1] == 3.0
+        }
+    }
 }

@@ -59,26 +59,17 @@ priv fn vae_unscale(z: [f32]) -> Vec<f32> fails { Fault } {
     x
 }
 
-// All feature maps are HWC. The residual, input and convolution output may be
-// hundreds of MB each; add the shortcut and bias in one pass over the result.
-priv fn vae_residual(mut y: [f32], skip: [f32], bias: [f32], offset: [f32]) needs { std.tasks.Tasks } {
-    let channels = if bias.is_empty() { 4 } else { bias.len() }
-    let chunk = (65536 / channels + 1) * channels
-    std.tasks.par_for_chunks_mut(mut y, chunk) { i, mut block =>
-        let base = i * chunk
-        let row: u64 = 0
-        while row < block.len() {
-            let c: u64 = 0
-            while c < channels {
-                let j = row + c
-                let raw = std.simd.f32x4.load_slice(block, j)
-                let v = if bias.is_empty() { raw } else { std.simd.f32x4.add(raw, std.simd.f32x4.load_slice(bias, c)) }
-                let h = std.simd.f32x4.load_slice(skip, base + j)
-                if !offset.is_empty() { h = std.simd.f32x4.add(h, std.simd.f32x4.load_slice(offset, c)) }
-                std.simd.f32x4.store_slice(std.simd.f32x4.add(v, h), mut block, j)
-                c += 4
-            }
-            row += channels
+// Only the unit skips around the mid-block and final encoder stage remain
+// host-side. Channel-biased residuals stay in the GPU feature banks.
+priv fn vae_residual(mut y: [f32], skip: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut y, 65536) { i, mut block =>
+        let base = i * 65536
+        let j: u64 = 0
+        while j < block.len() {
+            let a = std.simd.f32x4.load_slice(block, j)
+            let b = std.simd.f32x4.load_slice(skip, base + j)
+            std.simd.f32x4.store_slice(a + b, mut block, j)
+            j += 4
         }
     }
 }
