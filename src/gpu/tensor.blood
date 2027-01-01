@@ -98,10 +98,11 @@ priv fn submit_matrix(mut gpu: Gpu, spec: Matrix, a: [f32], b: [u8], c: [f32], m
     let key = if conv { "conv3" } else { "gemm" }
     let pack_key = if spec.norm_silu { "pack-silu-${spec.kind}" } else if spec.swiglu { "pack-gated-${spec.kind}" } else { "pack-${spec.kind}" }
     let input_lanes = if spec.norm_silu { spec.width * spec.height * 32 } else { na }
-    let shader = if gpu.pipelines.contains(key) { "" } else { multiply_program(conv) }
+    let grid = if conv { VkGrid { x: blocks(spec.n, 64), y: blocks(spec.m, 64) } } else { dense_grid(spec.m, spec.n) }
+    let shader = if gpu.pipelines.contains(key) { "" } else if conv { convolution_program() } else { dense_program(false) }
     let prepare = if gpu.pipelines.contains(pack_key) { "" } else { pack_program(spec.kind, spec.norm_silu, spec.swiglu) }
     gpu.packed(key, shader, a, b, c, mut dst, params,
-        blocks(spec.n, 64), blocks(spec.m, 64), 1,
+        grid.x, grid.y, grid.z,
         pack_key, prepare, (na + nb) * 16, blocks(input_lanes + nb, 128))?
 }
 

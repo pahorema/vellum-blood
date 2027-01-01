@@ -1,0 +1,43 @@
+namespace studio
+
+test "dense NAX packed and separate operands cover complete and partial tiles" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.Host } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let shapes: [[u64; 3]; 6] = [
+                [1, 4, 16], [17, 20, 32], [31, 44, 48],
+                [33, 60, 80], [64, 128, 256], [79, 132, 112]
+            ]
+            let pack = pack_program(255, false, false)
+            for layout in 0..2 {
+                let key = "dense-$layout"
+                let shader = dense_program(layout == 1)
+                for shape in shapes {
+                    let m = shape[0]
+                    let n = shape[1]
+                    let k = shape[2]
+                    let na = blocks(m, 16) * k * 2
+                    let nb = blocks(n, 16) * k * 2
+                    let params: [u32; 11] = [m.to_u32(), n.to_u32(), k.to_u32(), na.to_u32(), nb.to_u32(), 0, 0, 0, 1, 0, 0]
+                    let grid = dense_grid(m, n)
+                    let w = tensor_series(n * k, 5)
+                    let x = tensor_series(m * k, 2 + layout)
+                    let packed = Vec.filled<f32>((na + nb) * 4, 0.0)
+                    let out = Vec.filled<f32>(m * n, 0.0)
+                    gpu.dispatch("pack", pack, x, [], w, mut packed, params, blocks(na + nb, 128), 1, 1)?
+                    let split = if layout == 0 { 0 } else { na * 4 }
+                    gpu.flash(key, shader, packed[..split], packed[split..], [], mut out, params, grid.x, grid.y, grid.z)?
+                    // Binary fractions keep both products and sums exact.
+                    for i in 0..m {
+                        for j in 0..n {
+                            let sum: f32 = 0.0
+                            for t in 0..k { sum += x[i * k + t] * w[j * k + t] }
+                            assert out[i * n + j] == sum
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

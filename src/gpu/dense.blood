@@ -1,0 +1,59 @@
+namespace studio
+
+priv fn dense_grid(m: u64, n: u64) -> VkGrid {
+    VkGrid { x: blocks(n, 128), y: blocks(m, 64) }
+}
+
+// Four subgroups each compute a 32x64 tile. Six packed loads feed eight
+// independent FP32 accumulators per K step, in the original reduction order.
+priv fn dense_program(separate: bool) -> str {
+    let source = matrix_prelude()
+    if separate {
+        source.push("\nlayout(binding=0,std430) readonly buffer Activations { uvec4 lhs[]; };\n")
+    } else {
+        source.push("\n#define lhs src\n")
+    }
+    let base = if separate { "0u" } else { "na" }
+    source.push("""
+layout(local_size_x=128) in;
+layout(binding=1,std430) readonly buffer Operands { uvec4 src[]; };
+layout(binding=3,std430) writeonly buffer Result { vec4 y[]; };
+layout(push_constant) uniform Params { uint M,N,K,na,nb; };
+void main() {
+    uint s=gl_SubgroupID,l=gl_SubgroupInvocationID;
+    uint m=gl_WorkGroupID.y*64u+(s>>1)*32u;
+    uint n=gl_WorkGroupID.x*128u+(s&1u)*64u;
+    if(m>=M || n>=N) return;
+    // Missing fragments reuse the first valid one. Only the stores need
+    // per-lane masking, even for one row or four columns.
+    uint pitch=K*2u;
+    uint pa=(m>>4)*pitch+l,pb=$base+(n>>4)*pitch+l;
+    uint pa1=pa+(m+16u<M?pitch:0u);
+    uint pb1=pb+(n+16u<N?pitch:0u);
+    uint pb2=pb+(n+32u<N?2u*pitch:0u);
+    uint pb3=pb+(n+48u<N?3u*pitch:0u);
+    Acc acc[8];
+    [[unroll]] for(int i=0;i<8;i++) acc[i]=Acc(0.);
+    for(uint p=0u;p<pitch;p+=32u) {
+        uvec4 a0=lhs[pa+p],a1=lhs[pa1+p];
+        uvec4 b0=src[pb+p],b1=src[pb1+p],b2=src[pb2+p],b3=src[pb3+p];
+        Left A0,A1; Right B0,B1,B2,B3;
+        DECODE(A0,a0) DECODE(A1,a1)
+        DECODE(B0,b0) DECODE(B1,b1) DECODE(B2,b2) DECODE(B3,b3)
+        acc[0]=coopMatMulAdd(A0,B0,acc[0]); acc[1]=coopMatMulAdd(A0,B1,acc[1]);
+        acc[2]=coopMatMulAdd(A0,B2,acc[2]); acc[3]=coopMatMulAdd(A0,B3,acc[3]);
+        acc[4]=coopMatMulAdd(A1,B0,acc[4]); acc[5]=coopMatMulAdd(A1,B1,acc[5]);
+        acc[6]=coopMatMulAdd(A1,B2,acc[6]); acc[7]=coopMatMulAdd(A1,B3,acc[7]);
+    }
+    uint r=m+laneRow(l),c=n+laneCol(l);
+    [[unroll]] for(int j=0;j<2;j++) {
+        int e=4*j;
+        [[unroll]] for(int i=0;i<8;i++) {
+            uint row=r+uint(j+(i/4)*16),col=c+uint((i%4)*16);
+            if(row<M && col<N) y[(row*N+col)>>2]=vec4(acc[i][e],acc[i][e+1],acc[i][e+2],acc[i][e+3]);
+        }
+    }
+}
+""")
+    source
+}
