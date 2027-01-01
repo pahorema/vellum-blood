@@ -1,0 +1,190 @@
+namespace studio
+
+priv fn desk_history_load() -> Vec<DeskRecord> needs { std.sys.Fs } {
+    let records: Vec<DeskRecord> = []
+    let files = std.sys.Fs.list(".studio/gallery") ?? return move records
+    files.sort_by { a, b => a.name.cmp(b.name) }
+    for file in files {
+        if !file.name.ends_with(".json") { continue }
+        let raw = fetch_text(".studio/gallery/${file.name}") ?? continue
+        let item = std.json.decode<DeskRecord>(raw) ?? continue
+        let .Ok(_) = try validate(item.job) else { continue }
+        if !desk_layer_geometry(item.layers) { continue }
+        records.push(move item)
+    }
+    move records
+}
+
+priv fn desk_layer_geometry(layers: [DeskLayer]) -> bool {
+    let slots = layers.len()
+    for layer in layers {
+        if layer.sketch.depth > layer.sketch.marks.len() { return false }
+        let mask = !layer.mask.is_empty()
+        for i in 0..layer.sketch.marks.len() {
+            let m: view DeskStroke = layer.sketch.marks[i]
+            if m.points.is_empty() || !(m.width > 0.0 && m.width.is_finite()) { return false }
+            if m.tool == .Mask && i < layer.sketch.depth { mask = true }
+        }
+        if mask { slots += 1 }
+    }
+    slots <= 10
+}
+
+priv fn desk_history_save(entry: DeskRecord) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    mkdir(".studio/gallery")?
+    store(".studio/gallery/${std.sys.Clock.wall().ns}.json", std.json.encode(entry))?
+}
+
+priv fn desk_reference_pixels(ref: DeskRef, mask: bool) -> Pixels needs { std.sys.Fs } fails { Fault } {
+    let w = ref.image.width
+    let h = ref.image.height
+    let pixels = if mask {
+        if ref.mask.path.is_empty() { desk_black_mask(w, h) }
+        else {
+            let file = load_pixels(ref.mask.path)?
+            desk_convert_mask(mut file, false)
+            if file.width == w && file.height == h { move file } else { resize_pixels(file, w, h)? }
+        }
+    } else {
+        let original = load_pixels(ref.image.path)?
+        if original.width != w || original.height != h { fail .Invalid("The dimensions of ${ref.image.path} changed. Add it again before painting.") }
+        move original
+    }
+    desk_raster(mut pixels, ref.sketch, mask)
+    move pixels
+}
+
+// Keep the numbers the user sees stable. All masks follow all original sources,
+// never interleaved with them. Both images sent to the model are disposable copies.
+priv fn desk_prepare_refs(mut job: Job, refs: [DeskRef]) needs { std.sys.Fs } fails { Fault } {
+    if desk_slots(refs) > 10 { fail .Invalid("At most 10 images, including masks.") }
+    let dir = ""
+    for i in 0..refs.len() {
+        let ref: view DeskRef = refs[i]
+        if desk_has_layer(ref, false) {
+            if dir.is_empty() { dir = new_job_folder()? }
+            let path = "$dir/paint-${i + 1}.png"
+            save_pixels(path, desk_reference_pixels(ref, false)?)?
+            job.references.push(move path)
+        } else { job.references.push(ref.image.path.clone()) }
+    }
+    for i in 0..refs.len() {
+        let ref: view DeskRef = refs[i]
+        if desk_has_layer(ref, true) {
+            if dir.is_empty() { dir = new_job_folder()? }
+            let path = "$dir/mask-${i + 1}.png"
+            save_pixels(path, desk_reference_pixels(ref, true)?)?
+            job.references.push(move path)
+        }
+        let mask_number = job.references.len()
+        desk_guide(mut job, ref, i + 1, mask_number)
+    }
+}
+
+priv fn desk_collision(job: Job, refs: [DeskRef]) -> bool needs { std.sys.Fs } fails { Fault } {
+    let exists = false
+    for i in 0..job.count {
+        let output = output_path(job, i)
+        if !(std.sys.Fs.exists(output) ?? false) { continue }
+        exists = true
+        let actual = std.path.resolve(output) ?? output.clone()
+        for ref in refs {
+            if actual == (std.path.resolve(ref.image.path) ?? ref.image.path.clone()) ||
+                (!ref.mask.path.is_empty() && actual == (std.path.resolve(ref.mask.path) ?? ref.mask.path.clone())) {
+                fail .Invalid("Choose a different output path. $output is an input to this job.")
+            }
+        }
+    }
+    exists
+}
+
+priv fn desk_generate(mut s: DeskState, replace: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Fault } {
+    if !s.folder.is_empty() { return }
+    s.modal = .None
+    let now = std.sys.Clock.wall()
+    let job = desk_job(s.form, s.prompt.doc.text(), now.ns)?
+    validate(job)?
+    if desk_collision(job, s.refs)? && !replace {
+        s.modal = .Overwrite
+        return
+    }
+    desk_prepare_refs(mut job, s.refs)?
+    let folder = start_job(s.executable, job)?
+    let date = std.time.format_rfc3339(now)
+    let record = DeskRecord {
+        job: move job, date: "${date[0..10]}  ${date[11..19]} UTC", prompt: s.prompt.doc.to_str(), rgba: s.form.rgba
+    }
+    for ref in s.refs {
+        record.layers.push(DeskLayer { source: ref.image.path.clone(), mask: ref.mask.path.clone(), sketch: ref.sketch.clone() })
+    }
+    s.pending = move record
+    s.folder = move folder
+    s.progress = "Starting renderer"
+    s.started = std.sys.Clock.now()
+    s.elapsed = 0
+    s.stopping = false
+    desk_note(mut s, "", false)
+}
+
+priv fn desk_open_result(mut s: DeskState, record: u64, index: u64) needs { std.sys.Fs, ui.WindowHost } fails { Fault } {
+    let path = output_path(s.history[record].job, index)
+    let photo = desk_photo(s.host, path, false)?
+    desk_release(s.host, s.output)
+    s.output = move photo
+    s.screen = .Output
+    s.record = record
+    s.index = index
+    s.canvas = true
+    s.markup = false
+}
+
+priv fn desk_dispose_refs(host: u64, refs: [DeskRef]) needs { ui.WindowHost } {
+    for ref in refs { desk_release_ref(host, ref) }
+}
+
+priv fn desk_restore_result(mut s: DeskState) needs { std.sys.Fs, ui.WindowHost } fails { Fault } {
+    let entry: view DeskRecord = s.history[s.record]
+    let refs: Vec<DeskRef> = []
+    errdefer desk_dispose_refs(s.host, refs)
+    for layer in entry.layers {
+        let photo = desk_photo(s.host, layer.source, false)?
+        refs.push(DeskRef { image: move photo, sketch: layer.sketch.clone() })
+        let i = refs.len() - 1
+        refs[i].sketch.tracking = false
+        if !layer.mask.is_empty() { refs[i].mask = desk_photo(s.host, layer.mask, true)? }
+    }
+    desk_dispose_refs(s.host, s.refs)
+    s.form = desk_restore(entry.job)
+    s.form.rgba = entry.rgba
+    s.prompt = DeskPrompt { doc: ui.doc.Document.new(entry.prompt.clone(), ui.doc.HistoryLimit { edits: 256 }) }
+    s.refs = move refs
+    s.selected = 0
+    s.tab = .Compose
+    s.canvas = false
+    desk_note(mut s, "Restored settings and editable layers", false)
+}
+
+priv fn desk_tick(mut s: DeskState) needs { std.sys.Fs, std.sys.Clock, WorkerHost, ui.WindowHost } fails { Fault } {
+    if s.folder.is_empty() { return }
+    let status = job_status(s.folder)
+    s.elapsed = (std.sys.Clock.now() - s.started) / 1000000000
+    if status.starts_with("Done: ") {
+        s.folder = ""
+        s.progress = ""
+        s.stopping = false
+        let record = std.mem.replace(mut s.pending, DeskRecord { job: Job {}, date: "" })
+        let ix = s.history.len()
+        let path = record.job.output.clone()
+        s.history.push(move record)
+        desk_note(mut s, "Saved $path · ${desk_elapsed(s.elapsed)}", false)
+        desk_history_save(s.history[ix])?
+        desk_open_result(mut s, ix, 0)?
+    } else if status.starts_with("Error: ") {
+        s.folder = ""
+        s.progress = ""
+        s.stopping = false
+        desk_note(mut s, status[7..status.len()].clone(), status != "Error: Cancelled")
+    } else {
+        s.progress = move status
+    }
+}
