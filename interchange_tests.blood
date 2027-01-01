@@ -1,0 +1,31 @@
+namespace studio
+
+test "packed latent and masked prompt Safetensors survive export and import" {
+    provide { std.sys.MemFs } {
+        let z = Latent { width: 3, height: 2, data: Vec.filled<f32>(384, -1.25) }
+        z.data[257] = 0.03125
+        save_latent("/sample.safetensors", z)?
+        let result = read_latent("/sample.safetensors", 3, 2)?
+        assert result.data == z.data
+        assert (try read_latent("/sample.safetensors", 4, 2)) is .Err
+        let c = Context { hidden: Vec.filled<f32>(8192, 0.25), image_mask: [true, false] }
+        c.hidden[8001] = -12.0
+        save_context("/prompt.safetensors", c)?
+        let ctx = read_context("/prompt.safetensors", [])?
+        assert ctx.hidden == c.hidden && ctx.image_mask == c.image_mask
+    }
+}
+
+test "PNG retains unassociated alpha and RGB underneath transparent pixels" {
+    provide { std.sys.MemFs } {
+        let p = Pixels { width: 2, height: 1, rgba: [255, 0, 0, 0, 20, 100, 90, 77] }
+        save_pixels("/art/alpha.png", p)?
+        assert load_pixels("/art/alpha.png")?.rgba == p.rgba
+    }
+}
+
+test "reference dimensions round independently to the 32 pixel grid" {
+    assert dimensions(1024, 16, 9)? == (1376, 768)
+    assert dimensions(1024, 9, 16)? == (768, 1376)
+    assert dimensions(2048, 1, 1)? == (2048, 2048)
+}

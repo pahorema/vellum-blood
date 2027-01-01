@@ -1,0 +1,84 @@
+namespace studio
+
+// Keep intermediates in the public Safetensors format. The batch axis is one;
+// packed spatial rows follow Diffusers' order, with channels contiguous.
+priv fn tensor_file(header: str, values: [f32], mask: [bool]) -> Vec<u8> {
+    let size = (header.len() + 7) / 8 * 8
+    let data = Vec.with_capacity<u8>(8 + size + 4 * (values.len() + mask.len()))
+    data.push_u64_le(size)
+    data.push_str(header)
+    for _ in header.len()..size { data.push(32) }
+    for x in values { data.push_u32_le(x.to_bits()) }
+    for present in mask { data.push_u32_le(if present { 0x3f800000 } else { 0 }) }
+    data
+}
+
+priv fn save_context(path: str, ctx: Context) needs { std.sys.Fs } fails { Fault } {
+    let n = ctx.image_mask.len()
+    let bytes = ctx.hidden.len() * 4
+    let header = """
+{"prompt_embeds":{"dtype":"F32","shape":[1,$n,4096],"data_offsets":[0,$bytes]},"image_pad_mask":{"dtype":"F32","shape":[1,$n],"data_offsets":[$bytes,${bytes + 4 * n}]}}
+"""
+    store(path, tensor_file(header, ctx.hidden, ctx.image_mask))?
+}
+
+priv fn save_latent(path: str, z: Latent) needs { std.sys.Fs } fails { Fault } {
+    let header = """
+{"latents":{"dtype":"F32","shape":[1,${z.width * z.height},64],"data_offsets":[0,${z.data.len() * 4}]},"__metadata__":{"width":"${z.width * 16}","height":"${z.height * 16}"}}
+"""
+    store(path, tensor_file(header, z.data, []))?
+}
+
+priv fn check_rows(w: Weights, name: str, channels: u64) -> u64 fails { Fault } {
+    let dims = w.shape(name)?
+    if dims.len() == 3 && dims[0] == 1 && dims[2] == channels { return dims[1] }
+    if dims.len() == 2 && dims[1] == channels { return dims[0] }
+    fail .Model("Expected $name with shape [1, N, $channels]")
+}
+
+priv fn read_context(path: str, images: [Pixels]) -> Context needs { std.sys.Fs } fails { Fault } {
+    let w = Weights.open(path)?
+    defer Weights.close(move w)
+    let n = check_rows(w, "prompt_embeds", 4096)?
+    if n == 0 || n > 262144 { fail .Invalid("Embedding sequence length outside 1…262144") }
+    let mask = Vec.filled<bool>(n, false)
+    if w.has("image_pad_mask") {
+        let values = w.load("image_pad_mask")?
+        if values.len() != n { fail .Invalid("Image mask does not match prompt length") }
+        for i in 0..n { mask[i] = values[i] != 0.0 }
+    } else if !images.is_empty() { fail .Invalid("Image references require image_pad_mask in the embedding file") }
+    let hidden = w.load("prompt_embeds")?
+    // Remove padding before DiT computes positions. Support single-prompt
+    // exports from left- and right-padded batches.
+    if w.has("prompt_embeds_mask") {
+        let valid = w.load("prompt_embeds_mask")?
+        if valid.len() != n { fail .Invalid("Prompt mask does not match prompt length") }
+        let j: u64 = 0
+        for i in 0..n {
+            if valid[i] == 0.0 { continue }
+            if i != j {
+                let selected = mask[i]
+                mask[j] = selected
+                for c in 0..4096 {
+                    let x = hidden[i * 4096 + c]
+                    hidden[j * 4096 + c] = x
+                }
+            }
+            j += 1
+        }
+        if j == 0 { fail .Invalid("No valid tokens in prompt mask") }
+        hidden.truncate(j * 4096)
+        mask.truncate(j)
+    }
+    for v in hidden { if !v.is_finite() { fail .Invalid("Non-finite prompt embedding") } }
+    Context { hidden, image_mask: move mask }
+}
+
+priv fn read_latent(path: str, width: u64, height: u64) -> Latent needs { std.sys.Fs } fails { Fault } {
+    let w = Weights.open(path)?
+    defer Weights.close(move w)
+    if check_rows(w, "latents", 64)? != width * height { fail .Invalid("Initial latents do not match output dimensions") }
+    let data = w.load("latents")?
+    for v in data { if !v.is_finite() { fail .Invalid("Non-finite input latent") } }
+    Latent { width, height, data }
+}
