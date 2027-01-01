@@ -129,6 +129,16 @@ priv fn dit_merge_heads(mut dst: Vec<f32>, group: u64, width: u64, part: [f32]) 
     }
 }
 
+priv fn dit_progress(layer: u64, cache: PrefixCache, file: Option<std.os.Fd>, detail: str) needs { std.sys.Fs } fails { Fault } {
+    let mode = match cache.state {
+        .Empty => ""
+        .Collect => if file is .Some(_) { " · caching references on disk" } else { " · caching prefix" }
+        .Ready => " · cached prefix"
+        .Recompute => " · insufficient cache storage, recomputing prefix"
+    }
+    progress("Transformer ${layer + 1}/$DIT_LAYERS$detail$mode")?
+}
+
 priv fn dit_attention(mut gpu: Gpu, w: Weights, name: str, hidden: [f32], pass: DitPass, layer: u64, skip: u64,
     mut cache: PrefixCache, file: Option<std.os.Fd>) -> Vec<f32>
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
@@ -137,7 +147,9 @@ priv fn dit_attention(mut gpu: Gpu, w: Weights, name: str, hidden: [f32], pass: 
         return dit_head_group(mut gpu, w, name, x, pass, layer, 0, skip, mut cache, file)?
     }
     let merged = Vec.filled<f32>(hidden.len() - skip * DIT_WIDTH, 0.0)
-    for group in 0..DIT_HEADS / pass.heads {
+    let groups = DIT_HEADS / pass.heads
+    for group in 0..groups {
+        dit_progress(layer, cache, file, " · attention ${group + 1}/$groups")?
         let part = dit_head_group(mut gpu, w, name, x, pass, layer, group, skip, mut cache, file)?
         dit_merge_heads(mut merged, group, pass.heads * DIT_DIM, part)
     }
@@ -173,6 +185,9 @@ priv fn dit_block(mut gpu: Gpu, w: Weights, layer: u64, mut hidden: [f32], pass:
     let at = skip
     let rows = hidden.len() / DIT_WIDTH
     while at < rows {
+        if rows - skip > 16384 && (at - skip) % 16384 == 0 {
+            dit_progress(layer, cache, file, " · feed-forward ${at - skip}/${rows - skip}")?
+        }
         let end = std.num.min(rows, at + 4096)
         let prefix = if at < pass.active_prefix { pass.active_prefix - at } else { 0 }
         let part = attended.view_of()[(at - skip) * DIT_WIDTH..(end - skip) * DIT_WIDTH]
@@ -202,13 +217,7 @@ pub fn predict(mut gpu: Gpu, w: Weights, ctx: Context, refs: [Latent], target: L
         active_prefix
     }
     for layer in 0..DIT_LAYERS {
-        let mode = match cache.state {
-            .Empty => ""
-            .Collect => if file is .Some(_) { " · caching references on disk" } else { " · caching prefix" }
-            .Ready => " · cached prefix"
-            .Recompute => " · insufficient cache storage, recomputing prefix"
-        }
-        progress("Transformer ${layer + 1}/$DIT_LAYERS$mode")?
+        dit_progress(layer, cache, file, "")?
         dit_block(mut gpu, w, layer, mut hidden, pass, mut cache, file)?
     }
     let rows = hidden.view_of()[active_prefix * DIT_WIDTH..]

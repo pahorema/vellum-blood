@@ -21,7 +21,7 @@ pub linear struct PrefixCache {
 }
 
 priv fn dit_unmap(move spill: Option<std.ReadMap>) {
-    if move spill is .Some(map) { let _ = try std.ReadMap.close(move map) }
+    if move spill is .Some(map) { std.ReadMap.close(move map) ?? () }
 }
 
 pub fn PrefixCache.close(move cache: PrefixCache) {
@@ -103,8 +103,7 @@ priv fn dit_begin_cache(mut cache: PrefixCache, layout: DitLayout, ctx: Context,
 // IEEE half here would double-round the mantissa and curtail the exponent.
 priv fn dit_pack_bf16(x: [f32], mut bytes: [u8]) {
     for i in 0..x.len() {
-        let bits = x[i].to_bits()
-        let rounded = bits.wrapping_add(32767 + ((bits >> 16) & 1))
+        let rounded = to_bfloat(x[i]).to_bits()
         bytes[2 * i] = (rounded >> 16).to_u8()
         bytes[2 * i + 1] = (rounded >> 24).to_u8()
     }
@@ -135,7 +134,7 @@ priv fn dit_finish_cache(mut cache: PrefixCache, file: Option<std.os.Fd>) needs 
                 return
             }
         }
-        let _ = try map.advise(.Sequential)
+        map.advise(.Sequential) ?? ()
         let old = std.mem.replace(mut cache.spill, .Some(move map))
         dit_unmap(move old)
     }

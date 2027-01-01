@@ -46,21 +46,41 @@ priv fn dit_mod_row(params: [f32], slot: u64, prefix: bool) -> [f32] {
 // squaring; E[x^2] - E[x]^2 loses the variance of nearly constant rows.
 priv fn dit_norm_row(x: [f32], scale: [f32], mut out: [f32]) {
     let n = x.len()
-    let sum = std.simd.f32x4.splat(0.0)
+    // Four independent accumulators hide the dependent add/FMA latency on
+    // Apple silicon and shorten the reduction chains for all 4096 channels.
+    let zero = std.simd.f32x4.splat(0.0)
+    let s0 = zero
+    let s1 = zero
+    let s2 = zero
+    let s3 = zero
     let i: u64 = 0
     while i < n {
-        sum = sum.add(std.simd.f32x4.load_slice(x, i))
-        i += 4
+        s0 = s0.add(std.simd.f32x4.load_slice(x, i))
+        s1 = s1.add(std.simd.f32x4.load_slice(x, i + 4))
+        s2 = s2.add(std.simd.f32x4.load_slice(x, i + 8))
+        s3 = s3.add(std.simd.f32x4.load_slice(x, i + 12))
+        i += 16
     }
-    let mean = std.simd.f32x4.splat(sum.reduce_add() / n.to_f32())
-    let sq = std.simd.f32x4.splat(0.0)
+    let sum = s0.add(s1).add(s2.add(s3)).reduce_add()
+    let mean = std.simd.f32x4.splat(sum / n.to_f32())
+    s0 = zero
+    s1 = zero
+    s2 = zero
+    s3 = zero
     i = 0
     while i < n {
-        let centered = std.simd.f32x4.load_slice(x, i).sub(mean)
-        sq = centered.fma(centered, sq)
-        i += 4
+        let a = std.simd.f32x4.load_slice(x, i).sub(mean)
+        let b = std.simd.f32x4.load_slice(x, i + 4).sub(mean)
+        let c = std.simd.f32x4.load_slice(x, i + 8).sub(mean)
+        let d = std.simd.f32x4.load_slice(x, i + 12).sub(mean)
+        s0 = a.fma(a, s0)
+        s1 = b.fma(b, s1)
+        s2 = c.fma(c, s2)
+        s3 = d.fma(d, s3)
+        i += 16
     }
-    let inv = std.simd.f32x4.splat(1.0 / std.f32.sqrt(sq.reduce_add() / n.to_f32() + DIT_EPS))
+    let sq = s0.add(s1).add(s2.add(s3)).reduce_add()
+    let inv = std.simd.f32x4.splat(1.0 / std.f32.sqrt(sq / n.to_f32() + DIT_EPS))
     i = 0
     while i < n {
         let centered = std.simd.f32x4.load_slice(x, i).sub(mean)

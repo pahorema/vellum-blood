@@ -9,6 +9,7 @@ priv const DIT_EPS: f32 = 0.000001
 
 // A text run uses source as an offset into the unexpanded VLM context. An
 // image block uses it as the image index, with the target after all references.
+@derive(Copy)
 priv struct DitPart {
     source: u64
     start: u64
