@@ -1,0 +1,205 @@
+namespace studio
+
+// A descriptor owns no data. Its byte span is checked once at open time and
+// addresses one of the mappings owned by Weights, including split GGUF views.
+priv struct WeightTensor {
+    shape: Vec<u64>
+    kind: u64
+    elements: u64
+    shard: u64 = 0
+    offset: u64
+    bytes: u64
+}
+
+pub linear struct Weights {
+    priv maps: Vec<std.ReadMap>
+    priv tensors: Map<str, WeightTensor>
+}
+
+priv fn weights_unmap(move file: std.ReadMap) {
+    std.ReadMap.close(move file) ?? ()
+}
+
+priv fn weights_release(move maps: Vec<std.ReadMap>) {
+    for file in move maps { weights_unmap(move file) }
+}
+
+pub fn Weights.close(move w: Weights) {
+    match w { Weights { maps, .. } => weights_release(move maps) }
+}
+
+priv fn weights_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => fail .Model("Cannot map $path: ${kind.message()}")
+    }
+}
+
+/// Open a Diffusers component directory, an explicit Safetensors file or
+/// shard index, or one Unsloth GGUF. The files must remain immutable until close.
+pub fn Weights.open(path: str) -> Weights needs { std.sys.Fs } fails { Fault } {
+    let maps = Vec.new_linear<std.ReadMap>()
+    errdefer weights_release(move maps)
+    let tensors: Map<str, WeightTensor> = Map.new()
+    if path.ends_with(".gguf") {
+        maps.push_linear(weights_map(path)?)
+        let data = maps.view_linear()[0].view_of()
+        weights_gguf(data, data.len(), mut tensors)?
+    } else {
+        let source = weights_source(path)?
+        let total: u64 = 0
+        for file in source.paths {
+            let shard = maps.len_linear()
+            maps.push_linear(weights_map(file)?)
+            let data = maps.view_linear()[shard].view_of()
+            let bytes = weights_safetensors(data, shard, source, mut tensors) catch {
+                std.json.Bad { at, expected, .. } => fail .Model("Invalid Safetensors header in $file at $at: expected $expected")
+                Fault.Model(reason) => fail .Model("$file: $reason")
+                _ => ?
+            }
+            total = total.checked_add(bytes) catch { std.Overflow {} => fail .Model("Weight size overflow in $path") }
+        }
+        if source.expected.len() != 0 && source.expected.len() != tensors.len() {
+            for key in source.expected.keys_view() {
+                if !tensors.contains(key) { fail .Model("Missing indexed tensor $key in $path") }
+            }
+        }
+        if source.total_size is .Some(size) && size != total {
+            fail .Model("Index for $path declares $size tensor bytes, found $total")
+        }
+    }
+    Weights { maps, tensors }
+}
+
+priv fn weights_register(mut tensors: Map<str, WeightTensor>, move name: str, move t: WeightTensor) fails { Fault } {
+    if name.is_empty() || name.contains("\0") { fail .Model("Invalid tensor name") }
+    if tensors.contains(name) { fail .Model("Duplicate tensor $name") }
+    tensors.insert(move name, move t)
+}
+
+// The Unsloth files use names up to 71 bytes. gguf.inspect_strict imposes
+// ggml's 63-byte C name limit, so use inspect and check the spans and names here.
+priv fn weights_gguf(data: [u8], size: u64, mut tensors: Map<str, WeightTensor>) fails { Fault } {
+    let info = gguf.inspect(data, size)
+    if !info.is_ok() { fail .Model("Invalid GGUF: ${info.status} after ${info.tensors_checked} tensors") }
+    if info.tensor_count == 0 { fail .Model("GGUF contains no tensors") }
+    let it = gguf.TensorIter.new(info)
+    let prefix = "model.diffusion_model."
+    let fused = "gate_up.weight"
+    let spans = Vec.with_capacity<(u64, u64)>(info.tensor_count)
+    for _ in 0..info.tensor_count {
+        let .Some(desc) = it.next(data) else { fail .Model("Invalid GGUF descriptor") }
+        let .Some(raw) = desc.name.slice(data) else { fail .Model("Truncated GGUF tensor name") }
+        let skip = if raw.starts_with(prefix) { prefix.len() } else { 0 }
+        let name = std.text.from_utf8_slice(raw[skip..]) catch {
+            std.Malformed {} => fail .Model("Invalid UTF-8 in GGUF tensor name")
+        }
+        let rank = desc.n_dims.to_u64()
+        let shape = Vec.with_capacity<u64>(rank)
+        for i in 0..rank { shape.push(desc.dims[rank - 1 - i]) }
+        let kind = desc.elem_type.to_u64()
+        let layout = quant_layout(kind)?
+        let bytes = desc.byte_len
+        let elements = bytes / layout.bytes * layout.elements
+        let offset = info.data_offset + desc.offset
+        spans.push((offset, offset + bytes))
+        // Unsloth concatenates gate_layer then proj along output rows. Each
+        // row consists of complete GGML blocks, so neither half needs copying.
+        if name.ends_with(".img_mlp.gate_up.weight") {
+            if rank != 2 || shape[0] % 2 != 0 { fail .Model("Invalid fused tensor $name") }
+            shape[0] /= 2
+            let base: view str = name[..name.len() - fused.len()]
+            let gate = WeightTensor { shape: shape.clone(), kind, elements: elements / 2, offset, bytes: bytes / 2 }
+            let up = WeightTensor { shape, kind, elements: elements / 2, offset: offset + bytes / 2, bytes: bytes / 2 }
+            weights_register(mut tensors, "${base}gate_layer.weight", move gate)?
+            weights_register(mut tensors, "${base}proj.weight", move up)?
+        } else {
+            weights_register(mut tensors, move name, WeightTensor { shape, kind, elements, offset, bytes })?
+        }
+    }
+    spans.sort()
+    let end = info.data_offset
+    for span in spans {
+        if span.0 < end { fail .Model("Overlapping GGUF tensors at byte ${span.0}") }
+        end = span.1
+    }
+}
+
+/// Validate a release header without mapping the payload. Pass its full file
+/// size to check data bounds, or zero when only the header size is known.
+pub fn Weights.inspect_gguf(header: [u8], size: u64) -> Vec<str> fails { Fault } {
+    let tensors: Map<str, WeightTensor> = Map.new()
+    weights_gguf(header, size, mut tensors)?
+    tensors.keys()
+}
+
+priv fn weights_find(w: Weights, name: str) -> view WeightTensor from { w } fails { Fault } {
+    let .Some(t) = w.tensors.get_view(name) else { fail .Model("Missing tensor $name") }
+    t
+}
+
+pub fn Weights.has(w: Weights, name: str) -> bool { w.tensors.contains(name) }
+
+pub fn Weights.shape(w: Weights, name: str) -> Vec<u64> fails { Fault } {
+    weights_find(w, name)?.shape.clone()
+}
+
+pub fn Weights.kind(w: Weights, name: str) -> u64 fails { Fault } {
+    weights_find(w, name)?.kind
+}
+
+priv fn weights_data(w: Weights, t: WeightTensor) -> [u8] from { w } {
+    let bytes = w.maps.view_linear()[t.shard].view_of()
+    bytes[t.offset..t.offset + t.bytes]
+}
+
+pub fn Weights.raw(w: Weights, name: str) -> [u8] from { w } fails { Fault } {
+    weights_data(w, weights_find(w, name)?)
+}
+
+pub fn Weights.load(w: Weights, name: str) -> Vec<f32> fails { Fault } {
+    let t = weights_find(w, name)?
+    let dst = Vec.filled<f32>(t.elements, 0.0)
+    unpack(t.kind, weights_data(w, t), mut dst.view_of_mut())?
+    dst
+}
+
+// Rank-one quantized tensors may start or end inside a block. Decode just
+// those edge blocks to scratch, streaming all whole blocks into the result.
+priv fn weights_range(kind: u64, data: [u8], first: u64, mut dst: [f32]) fails { Fault } {
+    let layout = quant_layout(kind)?
+    let width = layout.elements
+    let begin = first / width * layout.bytes
+    let skip = first % width
+    let pos: u64 = 0
+    while pos < dst.len() {
+        let remaining = dst.len() - pos
+        if skip == 0 && remaining >= width {
+            let blocks = remaining / width
+            let end = begin + blocks * layout.bytes
+            unpack(kind, data[begin..end], mut dst[pos..pos + blocks * width])?
+            begin = end
+            pos += blocks * width
+        } else {
+            let edge: [f32; 256] = [0.0; 256]
+            unpack(kind, data[begin..begin + layout.bytes], mut edge[..width])?
+            let take = std.num.min(remaining, width - skip)
+            let _ = std.slice.copy_from(mut dst[pos..pos + take], edge[skip..skip + take])
+            begin += layout.bytes
+            pos += take
+            skip = 0
+        }
+    }
+}
+
+/// Select along the outermost PyTorch axis, e.g. one embedding row.
+pub fn Weights.rows(w: Weights, name: str, start: u64, count: u64) -> Vec<f32> fails { Fault } {
+    let t = weights_find(w, name)?
+    if t.shape.is_empty() { fail .Model("Scalar tensor $name has no rows") }
+    let n = t.shape[0]
+    if start > n || count > n - start { fail .Model("Rows ($start, $count) out of range for $name with $n rows") }
+    if count == 0 { return [] }
+    let inner = t.elements / n
+    let dst = Vec.filled<f32>(inner * count, 0.0)
+    weights_range(t.kind, weights_data(w, t), inner * start, mut dst.view_of_mut())?
+    dst
+}

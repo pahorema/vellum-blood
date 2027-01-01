@@ -1,0 +1,153 @@
+namespace studio
+
+priv struct WeightSource {
+    paths: Vec<str> = []
+    expected: Map<str, u64> = Map.new()
+    total_size: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct WeightSpec {
+    dtype: str
+    shape: Vec<u64>
+    data_offsets: Vec<u64>
+}
+
+// Safetensors limits headers to 100 MB. Apply the same bound to the external
+// index so a path to a misnamed weight file cannot turn into a giant JSON read.
+priv const WEIGHTS_HEADER_LIMIT: u64 = 100_000_000
+
+priv fn weights_index(data: [u8], dir: str) -> WeightSource fails { Fault, std.json.Bad } {
+    if data.len() > WEIGHTS_HEADER_LIMIT { fail .Model("Safetensors shard index is too large") }
+    let doc = std.json.Cursor.new(data)
+    let source = WeightSource {}
+    let seen: Map<str, u64> = Map.new()
+    let found = false
+    while doc.next_field()? is .Some(field) {
+        if field.key_eq("metadata") {
+            source.total_size = field.value.opt_u64("total_size")?
+        } else if field.key_eq("weight_map") {
+            if found { fail .Model("Duplicate weight_map in shard index") }
+            found = true
+            let entries = field.value
+            while entries.next_field()? is .Some(entry) {
+                let key = entry.key_str()?
+                let file = entry.value.as_str()?
+                if !file.ends_with(".safetensors") || file.contains("/") || file.contains("\\") || file.contains("\0") {
+                    fail .Model("Invalid shard filename for $key: $file")
+                }
+                if source.expected.contains(key) { fail .Model("Duplicate indexed tensor $key") }
+                let shard = if seen.get_view(file) is .Some(id) {
+                    id
+                } else {
+                    let id = source.paths.len()
+                    source.paths.push(std.path.join(dir, file))
+                    seen.insert(move file, id)
+                    id
+                }
+                source.expected.insert(move key, shard)
+            }
+        }
+    }
+    if !doc.at_end() || source.paths.is_empty() { fail .Model("Invalid or empty Safetensors shard index") }
+    source
+}
+
+priv fn weights_open_index(path: str) -> WeightSource needs { std.sys.Fs } fails { Fault } {
+    let file = weights_map(path)?
+    defer weights_unmap(move file)
+    let dir = std.path.parent(path) ?? "."
+    weights_index(file.view_of(), dir) catch {
+        std.json.Bad { at, expected, .. } => fail .Model("Invalid shard index $path at $at: expected $expected")
+        _ => ?
+    }
+}
+
+priv fn weights_source(path: str) -> WeightSource needs { std.sys.Fs } fails { Fault } {
+    if path.ends_with(".safetensors") { return WeightSource { paths: [path.clone()] } }
+    if path.ends_with(".safetensors.index.json") { return weights_open_index(path)? }
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { kind, .. } => fail .Model("Cannot list $path: ${kind.message()}")
+    }
+    let index: Option<str> = .None
+    let paths: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".safetensors.index.json") {
+            if index.is_some() { fail .Model("Ambiguous Safetensors shard indexes in $path") }
+            index = .Some(std.path.join(path, entry.name))
+        } else if entry.name.ends_with(".safetensors") {
+            paths.push(std.path.join(path, entry.name))
+        }
+    }
+    // When present the published index is authoritative; unrelated checkpoints
+    // in the same directory must not silently override indexed tensors.
+    if index is .Some(file) { return weights_open_index(file)? }
+    if paths.is_empty() { fail .Model("No Safetensors weights found in $path") }
+    WeightSource { paths }
+}
+
+priv fn weights_spec(move spec: WeightSpec, key: str, shard: u64, base: u64, size: u64) -> WeightTensor fails { Fault } {
+    let dtype = spec.dtype
+    let kind: u64 = match dtype {
+        "F32" => 0
+        "F16" => 1
+        "BF16" => 30
+        _ => fail .Model("Unsupported Safetensors dtype $dtype for $key")
+    }
+    if spec.data_offsets.len() != 2 { fail .Model("Expected two data offsets for $key") }
+    let lo = spec.data_offsets[0]
+    let hi = spec.data_offsets[1]
+    if lo > hi || hi > size { fail .Model("Out-of-range data offsets for $key") }
+    let elements: u64 = 1
+    for dim in spec.shape {
+        elements = elements.checked_mul(dim) catch { std.Overflow {} => fail .Model("Shape overflow for $key") }
+    }
+    let bytes = hi - lo
+    let width: u64 = if kind == 0 { 4 } else { 2 }
+    if bytes % width != 0 || bytes / width != elements || elements > std.u64.MAX / 4 {
+        fail .Model("Shape, dtype and byte range disagree for $key")
+    }
+    WeightTensor { shape: spec.shape, kind, elements, shard, offset: base + lo, bytes }
+}
+
+priv fn weights_safetensors(data: [u8], shard: u64, source: WeightSource, mut tensors: Map<str, WeightTensor>) -> u64 fails { Fault, std.json.Bad } {
+    if data.len() < 9 { fail .Model("Truncated Safetensors header") }
+    let length = data.load_u64_le(0)
+    if length > WEIGHTS_HEADER_LIMIT || length > data.len() - 8 || data[8] != '{' {
+        fail .Model("Invalid Safetensors header length or signature")
+    }
+    let base = 8 + length
+    let size = data.len() - base
+    let header = std.json.Cursor.new(data[8..base])
+    let spans: Vec<(u64, u64)> = []
+    let metadata = false
+    while header.next_field()? is .Some(field) {
+        if field.key_eq("__metadata__") {
+            if metadata { fail .Model("Duplicate Safetensors metadata") }
+            metadata = true
+            let fields = field.value
+            while fields.next_field()? is .Some(item) { let _ = item.value.as_str_raw()? }
+            continue
+        }
+        let key = field.key_str()?
+        if source.expected.len() != 0 {
+            let .Some(id) = source.expected.get_view(key) else { fail .Model("Unindexed tensor $key") }
+            if id != shard { fail .Model("Tensor $key is in the wrong shard") }
+        }
+        let spec = field.value.decode<WeightSpec>()?
+        let tensor = weights_spec(move spec, key, shard, base, size)?
+        spans.push((tensor.offset, tensor.offset + tensor.bytes))
+        weights_register(mut tensors, move key, move tensor)?
+    }
+    if !header.at_end() || spans.is_empty() { fail .Model("Invalid or empty Safetensors header") }
+    // JSON object order is arbitrary. Sorted ranges must tile the payload,
+    // including the last byte, with empty tensors sorted before nonempty ones.
+    spans.sort()
+    let pos = base
+    for span in spans {
+        if span.0 != pos { fail .Model("Gap or overlap in Safetensors payload at byte $pos") }
+        pos = span.1
+    }
+    if pos != data.len() { fail .Model("Trailing data after Safetensors payload") }
+    size
+}
