@@ -1,0 +1,152 @@
+namespace studio
+
+priv const DIT_HEADS: u64 = 32
+priv const DIT_DIM: u64 = 128
+priv const DIT_WIDTH: u64 = DIT_HEADS * DIT_DIM
+priv const DIT_CHANNELS: u64 = 64
+priv const DIT_LAYERS: u64 = 32
+priv const DIT_EPS: f32 = 0.000001
+
+// A text run uses source as an offset into the unexpanded VLM context. An
+// image block uses it as the image index, with the target after all references.
+priv struct DitPart {
+    source: u64
+    start: u64
+    count: u64
+    frame: u64
+    width: u64 = 0
+    height: u64 = 0
+}
+
+priv struct DitLayout {
+    parts: Vec<DitPart>
+    prefix: u64
+    total: u64
+}
+
+priv fn dit_image_count(image: Latent) -> u64 fails { Fault } {
+    let n = image.data.len() / DIT_CHANNELS
+    if n == 0 || image.data.len() % DIT_CHANNELS != 0 || n % 4 != 0 ||
+        image.width == 0 || n % image.width != 0 || n / image.width != image.height {
+        fail .Invalid("Expected a 64-channel image latent with four tokens per image slot")
+    }
+    n
+}
+
+priv fn dit_layout(ctx: Context, refs: [Latent], target: Latent) -> DitLayout fails { Fault } {
+    let slots = ctx.image_mask.len()
+    if ctx.hidden.len() != slots * DIT_WIDTH {
+        fail .Invalid("Prompt embedding length and image mask do not match")
+    }
+    let parts = Vec.with_capacity<DitPart>(2 * refs.len() + 2)
+    let cursor: u64 = 0
+    let frame: u64 = 0
+    let start: u64 = 0
+    // Each VLM image slot expands to four *consecutive* latent rows. Block
+    // boundaries come from latent shapes, even when two images are adjacent.
+    for index in 0..=refs.len() {
+        let text = cursor
+        while cursor < slots && !ctx.image_mask[cursor] { cursor += 1 }
+        if cursor != text {
+            let count = cursor - text
+            parts.push(DitPart { source: text, start, count, frame })
+            frame += count
+            start += count
+        }
+        if index == refs.len() { break }
+        let image = refs[index]
+        let count = dit_image_count(image)?
+        let end = cursor + count / 4
+        if end > slots { fail .Invalid("Missing prompt slots for reference ${index + 1}") }
+        while cursor < end {
+            if !ctx.image_mask[cursor] { fail .Invalid("Interrupted image slots for reference ${index + 1}") }
+            cursor += 1
+        }
+        parts.push(DitPart { source: index, start, count, frame, width: image.width, height: image.height })
+        frame += std.num.max(image.width, image.height)
+        start += count
+    }
+    if cursor != slots { fail .Invalid("More image slots than supplied references") }
+    let count = dit_image_count(target)?
+    // Keep room for the residual, normalized activations, joined heads and
+    // device buffers on a 24 GiB machine. Ten 2K references plus a 2K target fit.
+    if start + count > 200000 {
+        fail .Invalid("The joint sequence exceeds 200,000 tokens. Reduce the reference resolution or target size.")
+    }
+    parts.push(DitPart { source: refs.len(), start, count, frame, width: target.width, height: target.height })
+    DitLayout { parts, prefix: start, total: start + count }
+}
+
+// The allowed keys in each row are exactly [0, limit). There is no padding:
+// Context is one sample with the padding and leading system tokens removed.
+priv fn dit_limits(layout: DitLayout, cached: bool) -> Vec<u32> {
+    if cached || layout.prefix == 0 { return [] }
+    let limits = Vec.with_capacity<u32>(layout.total)
+    for part in layout.parts {
+        let end = part.start + part.count
+        for q in part.start..end {
+            limits.push(if part.width == 0 { (q + 1).to_u32() } else { end.to_u32() })
+        }
+    }
+    limits
+}
+
+priv fn dit_frequencies(dim: u64) -> Vec<f32> {
+    Vec.from_fn(dim / 2) { i => 1.0 / std.f32.pow(10000.0, (i * 2).to_f32() / dim.to_f32()) }
+}
+
+// Complex pairs, adjacent in the head dimension. Spatial grids are centred
+// independently of the shared frame cursor, with the negative side longer on
+// odd axes, matching range(-(n - n//2), n//2).
+priv fn dit_angles(mut into: [f32], freq: [f32], position: i64) {
+    let pos = position.to_f32()
+    for i in 0..freq.len() {
+        let angle = std.f32.sin_cos(pos * freq[i])
+        into[2 * i] = angle.1
+        into[2 * i + 1] = angle.0
+    }
+}
+
+priv fn dit_spatial_grid(freq: [f32], size: u64) -> Vec<f32> {
+    let grid = Vec.filled<f32>(size * 56, 0.0)
+    let origin = (size - size / 2).to_i64()
+    for i in 0..size {
+        let row = grid.slice_mut(56 * i, 56 * (i + 1))
+        dit_angles(mut row, freq, i.to_i64() - origin)
+    }
+    grid
+}
+
+priv fn dit_rotary(layout: DitLayout, cached: bool) -> Vec<f32> {
+    let skip = if cached { layout.prefix } else { 0 }
+    let phases = Vec.filled<f32>((layout.total - skip) * DIT_DIM, 0.0)
+    let temporal = dit_frequencies(16)
+    let spatial = dit_frequencies(56)
+    for part in layout.parts {
+        if part.start < skip { continue }
+        let offset = (part.start - skip) * DIT_DIM
+        if part.width == 0 {
+            for i in 0..part.count {
+                let at = offset + i * DIT_DIM
+                let pos = (part.frame + i).to_i64()
+                let f = phases.slice_mut(at, at + 16)
+                dit_angles(mut f, temporal, pos)
+                let h = phases.slice_mut(at + 16, at + 72)
+                dit_angles(mut h, spatial, pos)
+                phases.copy_within(at + 72, at + 16, 56)
+            }
+        } else {
+            let frame = phases.slice_mut(offset, offset + 16)
+            dit_angles(mut frame, temporal, part.frame.to_i64())
+            let ys = dit_spatial_grid(spatial, part.height)
+            let xs = dit_spatial_grid(spatial, part.width)
+            for i in 0..part.count {
+                let at = offset + i * DIT_DIM
+                if i != 0 { phases.copy_within(at, offset, 16) }
+                phases.items.copy_from_slice(at + 16, ys, (i / part.width) * 56, 56)
+                phases.items.copy_from_slice(at + 72, xs, (i % part.width) * 56, 56)
+            }
+        }
+    }
+    phases
+}

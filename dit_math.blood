@@ -1,0 +1,115 @@
+namespace studio
+
+priv fn dit_time_features(t: f32, with_prefix: bool) -> Vec<f32> {
+    let rows: u64 = if with_prefix { 2 } else { 1 }
+    let out = Vec.filled<f32>(256 * rows, 0.0)
+    let time = t * 1000.0
+    let log_period = std.f32.ln(10000.0)
+    for i in 0..128 {
+        let frequency = std.f32.exp(-log_period * i.to_f32() / 128.0)
+        let angle = std.f32.sin_cos(time * frequency)
+        out[i] = angle.1
+        out[128 + i] = angle.0
+        // The extra row is the embedding of time zero, not a row of zeros.
+        if with_prefix { out[256 + i] = 1.0 }
+    }
+    out
+}
+
+priv fn dit_silu(mut x: [f32]) {
+    for a in mut x { a = a / (1.0 + std.f32.exp(-a)) }
+}
+
+priv fn dit_gelu(mut x: [f32]) {
+    for a in mut x {
+        a = 0.5 * a * (1.0 + std.f32.tanh(0.7978845608028654 * (a + 0.044715 * a * a * a)))
+    }
+}
+
+// Each modulation row is [attention scale, attention gate, FF scale, FF
+// gate]. Transform it once for all layers, not once per token per layer.
+priv fn dit_prepare_modulation(mut params: [f32]) {
+    for i in 0..params.len() {
+        if (i / DIT_WIDTH) % 2 == 0 { params[i] += 1.0 }
+        else { params[i] = std.f32.tanh(params[i]) }
+    }
+}
+
+// The timestep row comes first and the optional t=0 row second. Slices may
+// straddle this boundary (e.g. a feed-forward strip containing both kinds).
+priv fn dit_mod_row(params: [f32], slot: u64, prefix: bool) -> [f32] {
+    let at = (slot + if prefix { 4 } else { 0 }) * DIT_WIDTH
+    params[at..at + DIT_WIDTH]
+}
+
+// LayerNorm with no affine parameters or shift. Subtract the mean before
+// squaring; E[x^2] - E[x]^2 loses the variance of nearly constant rows.
+priv fn dit_norm_row(x: [f32], scale: [f32], mut out: [f32]) {
+    let n = x.len()
+    let sum = std.simd.f32x4.splat(0.0)
+    let i: u64 = 0
+    while i < n {
+        sum = sum.add(std.simd.f32x4.load_slice(x, i))
+        i += 4
+    }
+    let mean = std.simd.f32x4.splat(sum.reduce_add() / n.to_f32())
+    let sq = std.simd.f32x4.splat(0.0)
+    i = 0
+    while i < n {
+        let centered = std.simd.f32x4.load_slice(x, i).sub(mean)
+        sq = centered.fma(centered, sq)
+        i += 4
+    }
+    let inv = std.simd.f32x4.splat(1.0 / std.f32.sqrt(sq.reduce_add() / n.to_f32() + DIT_EPS))
+    i = 0
+    while i < n {
+        let centered = std.simd.f32x4.load_slice(x, i).sub(mean)
+        let gain = std.simd.f32x4.load_slice(scale, i)
+        centered.mul(inv).mul(gain).store_slice(mut out, i)
+        i += 4
+    }
+}
+
+priv fn dit_modulated_norm(x: [f32], params: [f32], slot: u64, prefix: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(x.len(), 0.0)
+    for row in 0..x.len() / DIT_WIDTH {
+        let at = row * DIT_WIDTH
+        let dst = out.slice_mut(at, at + DIT_WIDTH)
+        dit_norm_row(x[at..at + DIT_WIDTH], dit_mod_row(params, slot, row < prefix), mut dst)
+    }
+    out
+}
+
+priv fn dit_residual(mut x: [f32], update: [f32], params: [f32], slot: u64, prefix: u64) {
+    for row in 0..x.len() / DIT_WIDTH {
+        let gate = dit_mod_row(params, slot, row < prefix)
+        let at = row * DIT_WIDTH
+        let i: u64 = 0
+        while i < DIT_WIDTH {
+            let g = std.simd.f32x4.load_slice(gate, i)
+            let old = std.simd.f32x4.load_slice(x, at + i)
+            let delta = std.simd.f32x4.load_slice(update, at + i)
+            g.fma(delta, old).store_slice(mut x, at + i)
+            i += 4
+        }
+    }
+}
+
+priv fn dit_rotate(mut x: [f32], phases: [f32], heads: u64) {
+    for row in 0..phases.len() / DIT_DIM {
+        let base = row * DIT_DIM
+        for head in 0..heads {
+            let at = (row * heads + head) * DIT_DIM
+            let i: u64 = 0
+            while i < DIT_DIM {
+                let a = x[at + i]
+                let b = x[at + i + 1]
+                let c = phases[base + i]
+                let s = phases[base + i + 1]
+                x[at + i] = a * c - b * s
+                x[at + i + 1] = a * s + b * c
+                i += 2
+            }
+        }
+    }
+}
