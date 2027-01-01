@@ -7,7 +7,7 @@ priv fn prompt_context(mut gpu: Gpu, job: Job, images: [Pixels], negative: bool,
     let source = if negative { job.negative_embeddings } else { job.embeddings }
     if !source.is_empty() { return read_context(source, images)? }
     let w = Weights.open("${job.model}/text_encoder")?
-    defer Weights.close(move w)
+    defer release_encoder(move w)
     encode_prompt(mut gpu, w, "${job.model}/processor/tokenizer.json", prompt, images)?
 }
 

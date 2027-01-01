@@ -15,6 +15,7 @@ pub linear struct Weights {
     priv maps: Vec<std.ReadMap>
     priv tensors: Map<str, WeightTensor>
     priv adapters: Map<str, Vec<LowRank>> = Map.new()
+    priv files: Vec<str> = []
 }
 
 priv fn weights_unmap(move file: std.ReadMap) {
@@ -41,6 +42,7 @@ pub fn Weights.open(path: str) -> Weights needs { std.sys.Fs } fails { Fault } {
     let maps = Vec.new_linear<std.ReadMap>()
     errdefer weights_release(move maps)
     let tensors: Map<str, WeightTensor> = Map.new()
+    let files: Vec<str> = []
     if path.ends_with(".gguf") {
         maps.push_linear(weights_map(path)?)
         let data = maps.view_linear()[0].view_of()
@@ -67,8 +69,9 @@ pub fn Weights.open(path: str) -> Weights needs { std.sys.Fs } fails { Fault } {
         if source.total_size is .Some(size) && size != total {
             fail .Model("Index for $path declares $size tensor bytes, found $total")
         }
+        files = move source.paths
     }
-    Weights { maps, tensors }
+    Weights { maps, tensors, files }
 }
 
 priv fn weights_register(mut tensors: Map<str, WeightTensor>, move name: str, move t: WeightTensor) fails { Fault } {

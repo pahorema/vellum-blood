@@ -1,5 +1,18 @@
 namespace studio
 
+// Aurora may prefer compressing hot anonymous activations to reclaiming
+// file pages (swappiness=200). Once conditioning finishes, retire only this
+// read-only encoder's cache, after unmapping its shards. No global VM changes.
+priv fn release_encoder(move w: Weights) needs { std.sys.Fs } {
+    let Weights { maps, files, .. } = move w
+    weights_release(move maps)
+    for path in files {
+        let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? continue
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.advise_file(fd.borrow(), 0, 0, .DontNeed) ?? ()
+    }
+}
+
 // Ahead by one layer: the entire text model plus GPU buffers cannot stay
 // resident alongside the desktop. Independent streams let the kernel queue
 // NVMe reads while NAX is busy; the mappings are borrowed, never copied.
