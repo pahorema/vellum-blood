@@ -9,7 +9,7 @@ Package {
         Dep { name: "regex", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["vk*", "shaderc_*", "@indirect", "memcpy", "waitpid", "getpid"]
+        symbols: ["vk*", "shaderc_*", "@indirect", "memcpy", "waitpid", "getpid", "statvfs"]
         linux: Link { libs: ["vulkan", "shaderc_shared"] }
     }
 }
