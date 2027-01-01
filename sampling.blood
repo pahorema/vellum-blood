@@ -1,0 +1,119 @@
+namespace studio
+
+pub fn validate(job: Job) fails { Fault } {
+    if job.references.len() > 10 { fail .Invalid("At most 10 images, including masks") }
+    for path in job.references {
+        if path.trim().is_empty() { fail .Invalid("Choose a file for each reference") }
+    }
+    if job.width % 32 != 0 || job.height % 32 != 0 || (job.width == 0) != (job.height == 0) || job.resolution < 32 || job.resolution % 32 != 0 {
+        fail .Invalid("Dimensions must be multiples of 32; use 0 × 0 for automatic sizing")
+    }
+    if job.width > 65536 || job.height > 65536 || job.width * job.height > 33554432 || job.resolution > 4096 {
+        fail .Invalid("Image exceeds the local working set (32 megapixels, 4096 reference level)")
+    }
+    if job.count == 0 || job.count > 10000 { fail .Invalid("Set batch size between 1 and 10000") }
+    if !job.cfg.is_finite() || job.cfg < 0.0 || job.cfg > std.f32.MAX.to_f64() { fail .Invalid("Use a nonnegative finite guidance scale") }
+    if !job.output.ends_with(".png") { fail .Invalid("Output must be a PNG path ending in .png") }
+    if job.sigmas.is_empty() && !job.turbo && (job.steps < 2 || job.steps > 100000) {
+        fail .Invalid("Standard terminal stretching needs between 2 and 100000 steps")
+    }
+    let last: f32 = 2.0
+    for s in job.sigmas {
+        if !s.is_finite() || s > 1.0 || s <= 0.0 || s.to_f32() >= last || s.to_f32() == 0.0 {
+            fail .Invalid("Sigmas must decrease from at most 1; omit the terminal 0")
+        }
+        last = s.to_f32()
+    }
+    if !job.turbo && last == 1.0 { fail .Invalid("The standard schedule cannot end at 1") }
+}
+
+// The saved Turbo grid overrides steps, but never overrides explicit sigmas.
+// The two checkpoints share a DiT architecture, not a time-shift policy.
+pub fn schedule(job: Job, tokens: u64) -> Vec<f32> fails { Fault } {
+    validate(job)?
+    let grid: Vec<f32> = []
+    if !job.sigmas.is_empty() {
+        for s in job.sigmas { grid.push(s.to_f32()) }
+    } else if job.turbo {
+        grid = [1.0, 0.978453, 0.954180, 0.926626, 0.895080, 0.845148, 0.704534, 0.414568]
+    } else {
+        for i in 0..job.steps { grid.push(((job.steps - i).to_f64() / job.steps.to_f64()).to_f32()) }
+    }
+    if !job.turbo {
+        let mu = 0.5 + 0.4 * (tokens.to_f64() - 256.0) / 7936.0
+        let e = std.f64.exp(mu).to_f32()
+        for s in mut grid { s = e / (e + (1.0 / s - 1.0)) }
+        let scale = (1.0 - grid[grid.len() - 1]) / 0.98
+        if scale <= 0.0 { fail .Invalid("The last shifted sigma is indistinguishable from 1") }
+        for s in mut grid { s = 1.0 - (1.0 - s) / scale }
+    }
+    grid.push(0.0)
+    grid
+}
+
+priv struct Noise {
+    state: Vec<u32>
+    index: u64 = 0
+}
+
+// Torch CPU generator: MT19937 with the low 24 bits used for each f32.
+pub fn Noise.new(seed: u64) -> Noise {
+    let state = Vec.with_capacity<u32>(624)
+    let v = (seed & 0xffffffff).to_u32()
+    state.push(v)
+    for i in 1..624 {
+        v = (v ^ (v >> 30)).wrapping_mul(1812433253).wrapping_add(i.to_u32())
+        state.push(v)
+    }
+    Noise { state: move state }
+}
+
+@overflow(wrap)
+priv fn Noise.uniform(mut rng: Noise) -> f32 {
+    let i = rng.index
+    let j = if i == 623 { 0 } else { i + 1 }
+    let z = (rng.state[i] & 0x80000000) | (rng.state[j] & 0x7fffffff)
+    let a: u32 = if z & 1 == 0 { 0 } else { 0x9908b0df }
+    let v = rng.state[if i < 227 { i + 397 } else { i - 227 }] ^ (z >> 1) ^ a
+    rng.state[i] = v
+    rng.index = j
+    v ^= v >> 11
+    v ^= (v << 7) & 0x9d2c5680
+    v ^= (v << 15) & 0xefc60000
+    v ^= v >> 18
+    (v & 0xffffff).to_f32() / 16777216.0
+}
+
+priv fn to_bfloat(x: f32) -> f32 {
+    let bits = x.to_bits()
+    std.f32.from_bits(bits.wrapping_add(32767 + ((bits >> 16) & 1)) & 0xffff0000)
+}
+
+// Diffusers draws channel-major normals in groups of 16, then transposes.
+pub fn Noise.draw(mut rng: Noise, width: u64, height: u64) -> Latent {
+    let n = width * height
+    let data = Vec.filled<f32>(n * 64, 0.0)
+    let radius: [f32; 8] = [0.0; 8]
+    for group in 0..n * 4 {
+        for i in 0..8 { radius[i] = std.f32.sqrt(-2.0 * std.f32.ln(1.0 - rng.uniform())) }
+        for i in 0..8 {
+            let theta = (6.283185307179586 * rng.uniform().to_f64()).to_f32()
+            let pos = group * 16 + i
+            data[pos % n * 64 + pos / n] = to_bfloat(radius[i] * theta.cos())
+            data[(pos + 8) % n * 64 + (pos + 8) / n] = to_bfloat(radius[i] * theta.sin())
+        }
+    }
+    Latent { width, height, data: move data }
+}
+
+priv fn advance(mut target: [f32], positive: [f32], negative: [f32], cfg: f32, delta: f32) fails { Fault } {
+    if positive.len() != target.len() || (!negative.is_empty() && negative.len() != target.len()) {
+        fail .Model("Denoiser returned an incompatible velocity field")
+    }
+    for i in 0..target.len() {
+        let velocity = if negative.is_empty() { positive[i] } else { negative[i] + cfg * (positive[i] - negative[i]) }
+        let next = target[i] + velocity * delta
+        if !next.is_finite() { fail .Model("Non-finite latent at element $i") }
+        target[i] = next
+    }
+}

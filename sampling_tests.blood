@@ -1,0 +1,44 @@
+namespace studio
+
+test "FlowMatchEuler dynamic shift and terminal stretch match Diffusers at 1K and 2K" {
+    let job = Job { turbo: false, steps: 4 }
+    let a = schedule(job, 4096)?
+    let b = schedule(job, 16384)?
+    assert a.len() == 5 && b.len() == 5
+    assert (a[1] - 0.7667093277).abs() < 0.000001
+    assert (a[2] - 0.4556137323).abs() < 0.000001
+    assert (b[1] - 0.8194198012).abs() < 0.000001
+    assert (b[2] - 0.5348256230).abs() < 0.000001
+    assert (b[3] - 0.02).abs() < 0.000001 && b[4] == 0.0
+}
+
+test "Turbo loads eight unshifted sigmas unless the caller overrides them" {
+    let grid = schedule(Job { turbo: true, steps: 36 }, 16384)?
+    assert grid.len() == 9 && grid[1] == 0.978453 && grid[7] == 0.414568 && grid[8] == 0.0
+    let alt = schedule(Job { turbo: true, sigmas: [0.9, 0.45] }, 900)?
+    assert alt.len() == 3 && alt[0] == 0.9 && alt[1] == 0.45 && alt[2] == 0.0
+    assert (try schedule(Job { sigmas: [1.0, 0.0] }, 64)) is .Err
+    assert (try schedule(Job { sigmas: [0.1, 0.2] }, 64)) is .Err
+}
+
+test "seed 42 reproduces Torch CPU BF16 samples after spatial packing" {
+    let rng = Noise.new(42)
+    let x = Noise.draw(mut rng, 2, 2)
+    assert x.data[0] == 1.9296875 && x.data[64] == 1.484375
+    assert x.data[128] == 0.90234375 && x.data[192] == -2.109375
+    assert x.data[1] == 0.6796875 && x.data[2] == -0.75390625
+    assert x.data[195] == 0.76171875
+}
+
+test "true CFG mixes velocity before the negative Euler increment" {
+    let x: Vec<f32> = [2.0, -0.5]
+    advance(mut x, [1.0, 0.0], [3.0, -1.0], 2.0, -0.5)?
+    assert x[0] == 2.5 && x[1] == -1.0
+}
+
+test "ten references including a mask are legal but an eleventh is not" {
+    let job = Job { references: Vec.filled<str>(10, "ref.png") }
+    validate(job)?
+    job.references.push("mask.png")
+    assert (try validate(job)) is .Err
+}
