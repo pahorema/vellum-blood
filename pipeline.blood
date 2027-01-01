@@ -3,7 +3,7 @@ namespace studio
 priv fn output_count(job: Job) -> u64 { (1 + job.more_prompts.len()) * job.count }
 
 priv fn prompt_context(mut gpu: Gpu, job: Job, images: [Pixels], negative: bool, prompt: str) -> Context
-    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     let source = if negative { job.negative_embeddings } else { job.embeddings }
     if !source.is_empty() { return read_context(source, images)? }
     let w = Weights.open("${job.model}/text_encoder")?
@@ -38,7 +38,7 @@ priv fn record_time(dir: str, stage: str, start: u64) needs { std.sys.Fs } fails
 
 priv fn denoise(mut gpu: Gpu, w: Weights, job: Job, refs: [Latent], ctx: Context, uncond: Option<Context>,
     mut positive_cache: PrefixCache, mut negative_cache: PrefixCache, mut z: Latent, grid: [f32], dir: str, batch: u64)
-    needs { Vk, Disk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    needs { Vk, Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     for i in 0..grid.len() - 1 {
         let begin = std.perf.now_ns()
         let label = "Image ${batch + 1}/${output_count(job)} · step ${i + 1}/${grid.len() - 1}"

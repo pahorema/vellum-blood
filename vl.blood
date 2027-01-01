@@ -113,7 +113,7 @@ priv fn vl_gather(move hidden: Vec<f32>, tokens: Tokens) -> Context {
 }
 
 pub fn encode_prompt(mut gpu: Gpu, w: Weights, tokenizer_path: str, prompt: str, images: [Pixels]) -> Context
-    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     let grids = Vec.with_capacity<VlGrid>(images.len())
     let slots = Vec.with_capacity<u64>(images.len())
     for pixels in images {
@@ -140,7 +140,9 @@ pub fn encode_prompt(mut gpu: Gpu, w: Weights, tokenizer_path: str, prompt: str,
         // In the last layer dropped system tokens are still keys/values but
         // their queries and MLP outputs can no longer influence the context.
         let skip = if layer + 1 == VL_LAYERS { tokens.drop_count } else { 0 }
-        vl_text_block(mut gpu, w, layer, mut hidden, mut scratch, layout, skip)?
+        with_prefetch(w, layer + 1, true) {
+            vl_text_block(mut gpu, w, layer, mut hidden, mut scratch, layout, skip)?
+        }
         if layer < 3 { vl_inject(mut hidden, mut stacks, layer) }
     }
     vl_gather(move hidden, tokens)

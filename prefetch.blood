@@ -1,0 +1,52 @@
+namespace studio
+
+// Ahead by one layer: the entire text model plus GPU buffers cannot stay
+// resident alongside the desktop. Independent streams let the kernel queue
+// NVMe reads while NAX is busy; the mappings are borrowed, never copied.
+priv fn touch_projection(bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let _ = bytes[at].black_box()
+        at += 16384
+    }
+}
+
+priv fn upcoming(w: Weights, name: str) -> [u8] from { w } {
+    let .Some(t) = w.tensors.get_view(name) else { return w.maps.view_linear()[0].view_of()[..0] }
+    weights_data(w, t)
+}
+
+@inline
+priv fn with_prefetch(w: Weights, layer: u64, text: bool, compute: () -> () fails E)
+    needs { std.tasks.Tasks } fails E {
+    let prefix = if text { "model.language_model.layers.$layer" } else { "transformer_blocks.$layer" }
+    let names: [str; 7] = if text {
+        ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
+    } else {
+        ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "img_mlp.gate_layer", "img_mlp.proj", "img_mlp.out"]
+    }
+    let q = upcoming(w, "$prefix.${names[0]}.weight")
+    let k = upcoming(w, "$prefix.${names[1]}.weight")
+    let v = upcoming(w, "$prefix.${names[2]}.weight")
+    let o = upcoming(w, "$prefix.${names[3]}.weight")
+    let gate = upcoming(w, "$prefix.${names[4]}.weight")
+    let up = upcoming(w, "$prefix.${names[5]}.weight")
+    let down = upcoming(w, "$prefix.${names[6]}.weight")
+    scope {
+        let qkv = fork {
+            touch_projection(q)
+            touch_projection(k)
+            touch_projection(v)
+        }
+        let output = fork { touch_projection(o) }
+        let a = fork { touch_projection(gate) }
+        let b = fork { touch_projection(up) }
+        let c = fork { touch_projection(down) }
+        defer std.tasks.Task.join_ok(move qkv)
+        defer std.tasks.Task.join_ok(move output)
+        defer std.tasks.Task.join_ok(move a)
+        defer std.tasks.Task.join_ok(move b)
+        defer std.tasks.Task.join_ok(move c)
+        compute()?
+    }
+}

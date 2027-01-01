@@ -199,7 +199,7 @@ priv fn dit_block(mut gpu: Gpu, w: Weights, layer: u64, mut hidden: [f32], pass:
 /// Predict flow velocity for only the target of an unpadded Qwen-Image 2.1
 /// sequence. Keep separate caches for the two branches of classifier-free guidance.
 pub fn predict(mut gpu: Gpu, w: Weights, ctx: Context, refs: [Latent], target: Latent, t: f32,
-    mut cache: PrefixCache, use_cache: bool) -> Vec<f32> needs { Vk, Disk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    mut cache: PrefixCache, use_cache: bool) -> Vec<f32> needs { Vk, Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     if !(t >= 0.0 && t <= 1.0) { fail .Invalid("Transformer timestep must be in [0, 1]") }
     let layout = dit_layout(ctx, refs, target)?
     let file = dit_begin_cache(mut cache, layout, ctx, refs, use_cache)
@@ -218,7 +218,9 @@ pub fn predict(mut gpu: Gpu, w: Weights, ctx: Context, refs: [Latent], target: L
     }
     for layer in 0..DIT_LAYERS {
         dit_progress(layer, cache, file, "")?
-        dit_block(mut gpu, w, layer, mut hidden, pass, mut cache, file)?
+        with_prefetch(w, layer + 1, false) {
+            dit_block(mut gpu, w, layer, mut hidden, pass, mut cache, file)?
+        }
     }
     let rows = hidden.view_of()[active_prefix * DIT_WIDTH..]
     let norm = dit_modulated_norm(rows, pass.condition.output, 0, 0)
