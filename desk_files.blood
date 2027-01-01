@@ -56,6 +56,7 @@ priv fn desk_mask(mut s: DeskState, path: str) needs { ui.WindowHost, std.sys.Fs
 priv fn desk_remove(mut s: DeskState) needs { ui.WindowHost } {
     let removed = s.refs.remove(s.selected) ?? return
     desk_release_ref(s.host, removed)
+    s.lens = DeskLens {}
     if s.refs.is_empty() {
         s.selected = 0
         s.screen = if s.output.path.is_empty() { .Welcome } else { .Output }

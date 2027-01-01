@@ -102,8 +102,7 @@ priv fn desk_dimensions(ix: u64, resolution: u64) -> (u64, u64) {
     let (_, w, h) = desk_ratio(ix)
     if w == 0 { return (0, 0) }
     // Scale the official 2K pairs, rounding each side to the nearest 32 px patch.
-    let n = std.num.min(resolution, 1_000_000_000)
-    (std.num.max(32, ((w * n + 32768) / 65536) * 32), std.num.max(32, ((h * n + 32768) / 65536) * 32))
+    (std.num.max(32, ((w * resolution + 32768) / 65536) * 32), std.num.max(32, ((h * resolution + 32768) / 65536) * 32))
 }
 
 priv fn desk_size(mut f: DeskForm, ix: u64, resolution: u64) {
@@ -117,6 +116,7 @@ priv fn desk_selected_ratio(f: DeskForm) -> Option<u64> {
     let w = std.num.parse_u64(f.width) ?? return .None
     let h = std.num.parse_u64(f.height) ?? return .None
     let n = std.num.parse_u64(f.resolution) ?? return .None
+    if n < 32 || n > 4096 || n % 32 != 0 { return .None }
     for ix in 0..8 {
         let (x, y) = desk_dimensions(ix, n)
         if x == w && y == h { return .Some(ix) }
@@ -150,6 +150,7 @@ priv fn desk_job(f: DeskForm, prompt: str, stamp: i64) -> Job fails { Fault } {
     if !std.f64.is_finite(cfg) || cfg < 0.0 { fail .Invalid("Guidance must be a finite, non-negative number.") }
     let caption = prompt.trim()
     if caption.is_empty() && f.embeddings.trim().is_empty() { fail .Invalid("Describe an image or load prompt embeddings.") }
+    if f.rgba && !(caption.ends_with(".") || caption.ends_with("!") || caption.ends_with("?") || caption.ends_with("。")) { caption.push(".") }
     let output = f.output.trim()
     let sigmas = desk_schedule(f.sigmas)?
     let steps = if !sigmas.is_empty() { sigmas.len() } else if f.turbo { 8 } else { desk_number(f.steps, "Steps")? }

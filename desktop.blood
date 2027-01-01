@@ -67,6 +67,11 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
         .Ink(ink) => s.ink = ink
         .StrokeSize(size) => s.thickness = size
         .Draw(ev) => desk_draw_mark(mut s, ev)?
+        .Pan(ev) => desk_pan(mut s.lens, ev)
+        .Zoom => {
+            if s.lens.zoom == 8.0 { s.lens = DeskLens {} } else { s.lens.zoom *= 2.0 }
+        }
+        .Fit => s.lens = DeskLens {}
         .Undo(redo) => desk_undo(mut s, redo)?
         .ClearMarks => {
             s.refs[s.selected].sketch.depth = 0
@@ -90,7 +95,10 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
         }
         .Page(ix) => s.browser.page = ix
         .HistoryPage(ix) => s.history_page = ix
-        .View(screen) => s.screen = screen
+        .View(screen) => {
+            s.screen = screen
+            s.lens = DeskLens {}
+        }
         .Record(ix) => desk_open_result(mut s, ix, 0)?
         .Image(ix) => {
             let current = s.record
@@ -126,6 +134,11 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
     }
 }
 
+priv fn desk_update(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskMsg>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, WorkerHost } {
+    if (try desk_handle(mut s, move msg, mut cmds)) is .Err(err) { desk_note(mut s, describe(err), true) }
+}
+
 priv fn desk_window(s: DeskState, mut sh: ui.app.Shell<u64, DeskMsg>) {
     sh.window_with(1, "Vellum", ui.app.WindowSpec {
         kind: .Standard { initial_size: ui.Size { w: 1240.0, h: 850.0 }, min: .Some(ui.Size { w: 420.0, h: 540.0 }) }
@@ -144,9 +157,7 @@ pub fn desktop(executable: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
     while !runner.should_exit() {
         let open = runner.next(mut state, desk_window,
             { _id, s, mut view => desk_view(s, mut view) },
-            { mut s, move msg, mut cmds =>
-                if (try desk_handle(mut s, move msg, mut cmds)) is .Err(err) { desk_note(mut s, describe(err), true) }
-            })
+            { mut s, move msg, mut cmds => desk_update(mut s, move msg, mut cmds) })
         if runner.has_open_error(1) { return 2 }
         if !open { break }
         if state.host == 0 {

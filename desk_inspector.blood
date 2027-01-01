@@ -84,7 +84,7 @@ priv fn desk_format(mut v: ui.View<DeskMsg>, f: DeskForm) {
             desk_labeled(mut v, "height", "Height", f.height, .Height)
             desk_labeled(mut v, "level", "Resolution", f.resolution, .Resolution)
         }
-        desk_copy(mut v, "units", "Use multiples of 32 px. Auto follows the reference aspect at the selected resolution.", DESK_SOFT)
+        desk_copy(mut v, "units", "Use multiples of 32 px. Auto follows the last input's aspect at the selected resolution.", DESK_SOFT)
     }
 }
 
@@ -146,6 +146,9 @@ priv fn desk_sampling(mut v: ui.View<DeskMsg>, f: DeskForm) {
         }
         desk_labeled(mut v, "sigmas", "Custom sigmas · optional", f.sigmas, .Sigmas)
         desk_copy(mut v, "sigmas-help", if f.turbo { "Turbo uses its saved 8-step schedule. To override, enter descending sigmas such as 1, 0.8, 0.45, 0.1. Omit zero." } else { "A descending list from at most 1 replaces the step schedule. Omit the terminal zero." }, DESK_SOFT)
+        if (std.num.parse_f64(f.cfg) ?? 1.0) > 1.0 && f.negative.is_empty() && f.negative_embeddings.is_empty() {
+            desk_copy(mut v, "cfg-help", "Add a negative prompt or negative embeddings to activate guidance.", DESK_CORAL)
+        }
         desk_toggle(mut v, "cache", "Reuse prefix KV cache", f.cache, .Cache)
     }
     desk_rule(mut v, "rule")

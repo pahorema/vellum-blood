@@ -37,6 +37,9 @@ priv enum DeskMsg {
     Ink(DeskInk)
     StrokeSize(f32)
     Draw(ui.DragEvent)
+    Pan(ui.DragEvent)
+    Zoom
+    Fit
     Undo(bool)
     ClearMarks
     Pick(DeskPick)
@@ -92,10 +95,35 @@ priv struct DeskRecord {
     rgba: bool = false
 }
 
+@derive(Copy)
+priv struct DeskLens {
+    zoom: f32 = 1.0
+    x: f32 = 0.5
+    y: f32 = 0.5
+    start_x: f32 = 0.5
+    start_y: f32 = 0.5
+}
+
+priv fn desk_pan(mut lens: DeskLens, e: ui.DragEvent) {
+    if e.kind == .Start {
+        lens.start_x = lens.x
+        lens.start_y = lens.y
+    } else if e.kind == .Cancel {
+        lens.x = lens.start_x
+        lens.y = lens.start_y
+    } else {
+        // e.rect is the full presented image after zoom, not its clipped viewport.
+        let span = 1.0 - 1.0 / lens.zoom
+        lens.x = std.num.clamp(lens.start_x - e.dx / (span * e.rect.w), 0.0, 1.0)
+        lens.y = std.num.clamp(lens.start_y - e.dy / (span * e.rect.h), 0.0, 1.0)
+    }
+}
+
 priv struct DeskState {
     executable: str
     host: u64 = 0
     screen: DeskView = .Welcome
+    lens: DeskLens = DeskLens {}
     tab: DeskTab = .Compose
     modal: DeskModal = .None
     browser: DeskBrowser = DeskBrowser {}
@@ -123,6 +151,7 @@ priv struct DeskState {
     pending: DeskRecord = DeskRecord { job: Job {}, date: "" }
     folder: str = ""
     progress: str = ""
+    fraction: f32 = 0.0
     note: str = ""
     bad: bool = false
     stopping: bool = false
@@ -189,6 +218,7 @@ priv fn desk_note(mut s: DeskState, move message: str, bad: bool) {
 priv fn desk_show_ref(mut s: DeskState, ix: u64) {
     s.selected = ix
     s.screen = .Reference
+    s.lens = DeskLens {}
     s.canvas = true
 }
 

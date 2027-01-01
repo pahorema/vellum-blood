@@ -98,7 +98,7 @@ priv fn desk_collision(job: Job, refs: [DeskRef]) -> bool needs { std.sys.Fs } f
     exists
 }
 
-priv fn desk_generate(mut s: DeskState, replace: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Fault } {
+priv fn desk_generate(mut s: DeskState, replace: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault } {
     if !s.folder.is_empty() { return }
     s.modal = .None
     let now = std.sys.Clock.wall()
@@ -120,6 +120,7 @@ priv fn desk_generate(mut s: DeskState, replace: bool) needs { std.sys.Fs, std.s
     s.pending = move record
     s.folder = move folder
     s.progress = "Starting renderer"
+    s.fraction = 0.0
     s.started = std.sys.Clock.now()
     s.elapsed = 0
     s.stopping = false
@@ -132,6 +133,7 @@ priv fn desk_open_result(mut s: DeskState, record: u64, index: u64) needs { std.
     desk_release(s.host, s.output)
     s.output = move photo
     s.screen = .Output
+    s.lens = DeskLens {}
     s.record = record
     s.index = index
     s.canvas = true
@@ -164,6 +166,31 @@ priv fn desk_restore_result(mut s: DeskState) needs { std.sys.Fs, ui.WindowHost 
     desk_note(mut s, "Restored settings and editable layers", false)
 }
 
+// Render status identifies the step about to run, so only credit earlier ones.
+priv fn desk_fraction(text: str, prior: f32) -> f32 {
+    if !(text.starts_with("Image ") || text.starts_with("Decoding image ")) { return prior }
+    let parts = text.split(" ")
+    let denoising = parts[0] == "Image"
+    let page = if denoising { 1u64 } else { 2u64 }
+    if page >= parts.len() { return prior }
+    let images = parts[page].split("/")
+    if images.len() != 2 { return prior }
+    let current = std.num.parse_f64(images[0]) ?? return prior
+    let count = std.num.parse_f64(images[1]) ?? return prior
+    let done: f64 = 1.0
+    if denoising {
+        if parts.len() < 5 { return prior }
+        let steps = parts[4].split("/")
+        if steps.len() != 2 { return prior }
+        let step = std.num.parse_f64(steps[0]) ?? return prior
+        let n = std.num.parse_f64(steps[1]) ?? return prior
+        if !(step >= 1.0 && step <= n) { return prior }
+        done = (step - 1.0) / n
+    }
+    if !(current >= 1.0 && current <= count) { return prior }
+    ((current - 1.0 + done) / count).to_f32()
+}
+
 priv fn desk_tick(mut s: DeskState) needs { std.sys.Fs, std.sys.Clock, WorkerHost, ui.WindowHost } fails { Fault } {
     if s.folder.is_empty() { return }
     let status = job_status(s.folder)
@@ -185,6 +212,9 @@ priv fn desk_tick(mut s: DeskState) needs { std.sys.Fs, std.sys.Clock, WorkerHos
         s.stopping = false
         desk_note(mut s, status[7..status.len()].clone(), status != "Error: Cancelled")
     } else {
-        s.progress = move status
+        if status != s.progress {
+            s.fraction = desk_fraction(status, s.fraction)
+            s.progress = move status
+        }
     }
 }

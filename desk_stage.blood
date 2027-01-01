@@ -38,7 +38,10 @@ priv fn desk_overlay(mut v: ui.View<DeskMsg>, ref: DeskRef, size: ui.Size) {
 
 priv fn desk_media(mut v: ui.View<DeskMsg>, s: DeskState, photo: DeskPhoto, w: f32, h: f32) {
     let size = desk_fit(photo.width.to_f32(), photo.height.to_f32(), w, h)
-    let style = v.style(ui.Style { bg: .Some(desk_c(DESK_INSET)), clip_children: true, radius: if s.screen == .Welcome { 16.0 } else { 2.0 } })
+    let style = v.style(ui.Style {
+        bg: .Some(desk_c(DESK_INSET)), clip_children: true, radius: if s.screen == .Welcome { 16.0 } else { 2.0 }
+        scale: s.lens.zoom, anchor_x: s.lens.x, anchor_y: s.lens.y
+    })
     v.stack("paper", ui.Box { w: desk_fixed(size.w), h: desk_fixed(size.h), style }) { mut v =>
         if s.screen != .Welcome && s.checker && !s.grid.is_none() { v.image("checker", size, s.grid) }
         if !photo.texture.is_none() {
@@ -50,6 +53,9 @@ priv fn desk_media(mut v: ui.View<DeskMsg>, s: DeskState, photo: DeskPhoto, w: f
     if s.screen == .Reference && s.markup {
         v.on_drag { e => .Some(DeskMsg.Draw(e)) }
         v.describe_label("Draw on reference ${s.selected + 1}")
+    } else if s.lens.zoom > 1.0 {
+        v.on_drag { e => .Some(DeskMsg.Pan(e)) }
+        v.describe_label("Pan image")
     }
 }
 
@@ -119,6 +125,9 @@ priv fn desk_stage_top(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
         }
         if s.screen != .Welcome {
             desk_button(mut v, "checker", "Grid", desk_fixed(48.0), 30.0, desk_on(s.checker), .Flip(.Checker))
+            let zoom = if s.lens.zoom == 1.0 { "Fit +" } else { "${s.lens.zoom.to_u64()}×" }
+            desk_button(mut v, "zoom", zoom, desk_fixed(48.0), 30.0, desk_on(s.lens.zoom > 1.0), .Zoom)
+            v.describe_label("Zoom image, up to 8×, then fit")
         }
         if s.screen == .Welcome || room >= 500.0 {
             desk_action(mut v, "full", "Full screen", 89.0, .Fullscreen)
@@ -142,7 +151,8 @@ priv fn desk_stage_bottom(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
                 let name = std.path.file_name(ref.image.path) ?? ref.image.path.clone()
                 desk_title(mut v, desk_tail(name, if room < 490.0 { 20 } else { 36 }))
                 let marks = ref.sketch.depth
-                desk_sub(mut v, "${ref.image.width} × ${ref.image.height}  ·  $marks marks")
+                if s.lens.zoom > 1.0 && !s.markup { desk_sub(mut v, "Drag to pan · Ctrl + 0 to fit") }
+                else { desk_sub(mut v, "${ref.image.width} × ${ref.image.height}  ·  $marks marks") }
             }
             if s.selected > 0 { desk_action(mut v, "prev", "Prev", 48.0, .Reference(s.selected - 1)) }
             if s.selected + 1 < s.refs.len() { desk_action(mut v, "next", "Next", 48.0, .Reference(s.selected + 1)) }
@@ -175,7 +185,8 @@ priv fn desk_stage(mut v: ui.View<DeskMsg>, s: DeskState, width: f32, height: f3
     v.col("stage", ui.Box { h: .Fill, gap: 14.0, align: .Center, pad: ui.Insets.xy(pad, 18.0) }) { mut v =>
         desk_stage_top(mut v, s, room)
         if editing { desk_tools(mut v, s, room) }
-        v.col("viewport", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let clip = v.style(ui.Style { clip_children: true })
+        v.col("viewport", ui.Box { h: .Fill, align: .Center, justify: .Center, style: clip }) { mut v =>
             match s.screen {
                 .Welcome => desk_media(mut v, s, DeskPhoto { width: 1200, height: 900, texture: s.print }, room, available)
                 .Reference => desk_media(mut v, s, s.refs[s.selected].image, room, available)
