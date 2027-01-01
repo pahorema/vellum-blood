@@ -1,0 +1,165 @@
+namespace studio
+
+// Linux LP64 statvfs: f_frsize and f_bavail are words one and four.
+pub extern service Disk {
+    fn free_blocks(path: std.ffi.CStr, @ptr mut stats: [u64]) -> i32 = "statvfs"
+}
+
+priv const DIT_CACHE_RAM: u64 = 2560 * 1024 * 1024
+priv const DIT_DISK_RESERVE: u64 = 8 * 1024 * 1024 * 1024
+
+@derive(Copy)
+priv enum DitCacheState { Empty, Collect, Ready, Recompute }
+
+/// One sampler branch and one transformer checkpoint. The prefix is stored
+/// post-RoPE, ordered by layer then head group, without any target rows.
+pub linear struct PrefixCache {
+    priv state: DitCacheState = .Empty
+    priv key: u64 = 0
+    priv ram: Vec<Vec<u8>> = []
+    priv spill: Option<std.ReadMap> = .None
+}
+
+priv fn dit_unmap(move spill: Option<std.ReadMap>) {
+    if move spill is .Some(map) { let _ = try std.ReadMap.close(move map) }
+}
+
+pub fn PrefixCache.close(move cache: PrefixCache) {
+    let PrefixCache { spill, .. } = move cache
+    dit_unmap(move spill)
+}
+
+priv fn dit_reset_cache(mut cache: PrefixCache) {
+    let old = std.mem.replace(mut cache, PrefixCache {})
+    PrefixCache.close(move old)
+}
+
+// A changed prompt or changed reference pixels invalidate the prefix even
+// when the geometry is identical. Image placeholders are never projected.
+priv fn dit_cache_key(layout: DitLayout, ctx: Context, refs: [Latent]) -> u64 {
+    let key = std.slice.hash(ctx.image_mask.view_of())
+    for part in layout.parts {
+        key = std.Hash.hash((key, part.width, part.height))
+        if part.width == 0 {
+            let start = part.source * DIT_WIDTH
+            let h = std.slice.hash(ctx.hidden.view_of()[start..start + part.count * DIT_WIDTH])
+            key = std.Hash.hash((key, h))
+        } else if part.source < refs.len() {
+            key = std.Hash.hash((key, std.slice.hash(refs[part.source].data.view_of())))
+        }
+    }
+    key
+}
+
+priv fn dit_cache_bytes(tokens: u64) -> u64 {
+    // K and V, each stored in two bytes per scalar.
+    tokens * DIT_LAYERS * DIT_WIDTH * 4
+}
+
+priv fn dit_disk_room(bytes: u64) -> bool needs { Disk } {
+    let stats: [u64; 14] = [0; 14]
+    if Disk.free_blocks(c".studio", mut stats) != 0 || stats[1] == 0 { return false }
+    stats[4] >= (bytes + DIT_DISK_RESERVE + stats[1] - 1) / stats[1]
+}
+
+// Only the descriptor, then the read-only mapping, keeps the temporary file
+// alive. Cancellation, errors and process termination cannot leak cache files.
+priv fn dit_spill_open(bytes: u64) -> Option<std.os.Fd> needs { Disk, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(".studio")?
+    if !dit_disk_room(bytes) { return .None }
+    let id = std.sys.Fs.temp_seed("dit")
+    let path = ".studio/kv-${id.0}-${id.1}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.remove(path)?
+    .Some(move fd)
+}
+
+priv fn dit_close_spill(move file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn dit_begin_cache(mut cache: PrefixCache, layout: DitLayout, ctx: Context, refs: [Latent], enabled: bool) -> Option<std.os.Fd> needs { Disk, std.sys.Fs } {
+    if !enabled || layout.prefix == 0 {
+        if !(cache.state is .Empty) { dit_reset_cache(mut cache) }
+        return .None
+    }
+    let key = dit_cache_key(layout, ctx, refs)
+    if !(cache.state is .Empty) {
+        if cache.key == key { return .None }
+        dit_reset_cache(mut cache)
+    }
+    cache.key = key
+    cache.state = .Collect
+    let bytes = dit_cache_bytes(layout.prefix)
+    if bytes <= DIT_CACHE_RAM { return .None }
+    let file: Option<std.os.Fd> = dit_spill_open(bytes) catch { std.sys.IoError { .. } => .None }
+    if file is .None { cache.state = .Recompute }
+    move file
+}
+
+// Match the cooperative-matrix attention shader's BF16 round-to-nearest-even.
+// Replaying the cache must feed it the same values as a fresh prefill; using
+// IEEE half here would double-round the mantissa and curtail the exponent.
+priv fn dit_pack_bf16(x: [f32], mut bytes: [u8]) {
+    for i in 0..x.len() {
+        let bits = x[i].to_bits()
+        let rounded = bits.wrapping_add(32767 + ((bits >> 16) & 1))
+        bytes[2 * i] = (rounded >> 16).to_u8()
+        bytes[2 * i + 1] = (rounded >> 24).to_u8()
+    }
+}
+
+priv fn dit_cache_append(mut cache: PrefixCache, file: Option<std.os.Fd>, k: [f32], v: [f32]) needs { std.sys.Fs } {
+    let n = 2 * k.len()
+    let packed = Vec.zeroed_u8(n * 2)
+    let keys = packed.slice_mut(0, n)
+    dit_pack_bf16(k, mut keys)
+    let values = packed.slice_mut(n, n * 2)
+    dit_pack_bf16(v, mut values)
+    if file is .Some(fd) {
+        std.sys.Fs.write_all(fd, packed) catch { std.sys.IoError { .. } => cache.state = .Recompute }
+    } else {
+        cache.ram.push(move packed)
+    }
+}
+
+// Commit only after every layer succeeded. A short-lived lack of disk space
+// is not fatal: the forward pass still produced a full prediction.
+priv fn dit_finish_cache(mut cache: PrefixCache, file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if !(cache.state is .Collect) { return }
+    if file is .Some(fd) {
+        let map = std.sys.Fs.mmap_ro_fd(fd) catch {
+            std.sys.IoError { .. } => {
+                cache.state = .Recompute
+                return
+            }
+        }
+        let _ = try map.advise(.Sequential)
+        let old = std.mem.replace(mut cache.spill, .Some(move map))
+        dit_unmap(move old)
+    }
+    cache.state = .Ready
+}
+
+priv fn dit_cache_load(cache: PrefixCache, index: u64, count: u64, values: bool, tail: [f32]) -> Vec<f32> {
+    let size = count * 2
+    let offset = if values { size } else { 0 }
+    if cache.spill is .Some(map) {
+        let at = index * size * 2 + offset
+        return dit_prepend_bf16(map.view_of()[at..at + size], tail)
+    }
+    dit_prepend_bf16(cache.ram[index].view_of()[offset..offset + size], tail)
+}
+
+priv fn dit_prepend_bf16(prefix: [u8], tail: [f32]) -> Vec<f32> {
+    let n = prefix.len() / 2
+    let result = Vec.filled<f32>(n + tail.len(), 0.0)
+    for i in 0..n {
+        let lo = prefix[2 * i].to_u32()
+        let hi = prefix[2 * i + 1].to_u32()
+        result[i] = std.f32.from_bits((lo << 16) | (hi << 24))
+    }
+    result.items.copy_from_slice(n, tail, 0, tail.len())
+    result
+}
