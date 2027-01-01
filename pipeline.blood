@@ -75,6 +75,11 @@ priv fn render(mut gpu: Gpu, job: Job, dir: str) -> str
         let last = images.len() - 1
         (images[last].width, images[last].height)
     }
+    let image_tokens = width * height / 256
+    for img in images { image_tokens += img.width * img.height / 256 }
+    if image_tokens >= 200000 {
+        fail .Invalid("Images alone fill the 200,000-token workspace; reduce reference resolution or target size")
+    }
     let grid = schedule(job, width * height / 256)?
     let use_cfg = job.cfg > 1.0 && (!job.negative.is_empty() || !job.negative_embeddings.is_empty())
     progress("Encoding prompt")?
