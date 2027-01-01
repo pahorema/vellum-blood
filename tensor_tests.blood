@@ -1,0 +1,132 @@
+namespace studio
+
+priv fn tensor_series(n: u64, salt: u64) -> Vec<f32> {
+    let x = Vec.with_capacity<f32>(n)
+    for i in 0..n { x.push((((i * 13 + salt * 17) % 31).to_f32() - 15.0) / 32.0) }
+    x
+}
+
+test "NAX native layout handles partial rows and columns" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.Host } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let x = tensor_series(71 * 64, 2)
+            let w = tensor_series(84 * 64, 5)
+            let y = matmul(mut gpu, x, w, 64)?
+            for i in 0..71 {
+                for j in 0..84 {
+                    let sum: f32 = 0.0
+                    for t in 0..64 { sum += x[i * 64 + t] * w[j * 64 + t] }
+                    assert y[i * 84 + j] == sum
+                }
+            }
+        }
+    }
+}
+
+test "Vulkan unpack agrees with host for every mixed quant block" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.Host } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let formats: [u64; 9] = [0, 1, 8, 10, 11, 12, 13, 14, 30]
+            let sizes: [u64; 9] = [1024, 512, 272, 84, 110, 144, 176, 210, 512]
+            let x = tensor_series(256 * 3, 5)
+            for f in 0..9 {
+                let kind = formats[f]
+                let raw: Vec<u8> = []
+                for i in 0..sizes[f] * 16 {
+                    let v = if i % 2 == 0 { (i * 75 + i / 5 + 13) % 256 } else { 51 + i % 9 }
+                    raw.push(v.to_u8())
+                }
+                let w = Vec.filled<f32>(256 * 16, 0.0)
+                unpack(kind, raw, mut w.view_of_mut())?
+                let out = project(mut gpu, x, raw, [], 256, 16, kind)?
+                for i in 0..3 {
+                    for j in 0..16 {
+                        let sum: f32 = 0.0
+                        for t in 0..256 { sum += x[i * 256 + t] * to_bfloat(w[j * 256 + t]) }
+                        assert (out[i * 16 + j] - sum).abs() <= 0.0001 * (1.0 + sum.abs())
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "implicit OIHW convolution includes padding, downsample and nearest upsample" {
+    provide { std.Unsafe } {
+        provide { Vk } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let a = tensor_series(8 * 4 * 16, 0)
+            let b = tensor_series(16 * 144, 1)
+            for stride in 0..3 {
+                let pad: u64 = if stride == 2 { 0 } else { 1 }
+                let wide: u64 = if stride == 0 { 16 } else { 8 / stride }
+                let m = wide * wide / 2
+                let spec = Matrix { m, n: 16, k: 144, kind: 255, width: 8, height: 4, channels: 16, stride, pad }
+                let out = Vec.filled<f32>(16 * m, 0.0)
+                submit_matrix(mut gpu, spec, a, [], b, mut out.view_of_mut())?
+                for p in 0..m {
+                    for j in 0..16 {
+                        let sum: f32 = 0.0
+                        for tap in 0..9 {
+                            let x = p % wide * std.num.max<u64>(stride, 1) + tap % 3
+                            let y = p / wide * std.num.max<u64>(stride, 1) + tap / 3
+                            if x < pad || y < pad { continue }
+                            let step: u64 = if stride == 0 { 2 } else { 1 }
+                            let u = (x - pad) / step
+                            let v = (y - pad) / step
+                            if u >= 8 || v >= 4 { continue }
+                            for t in 0..16 { sum += a[(v * 8 + u) * 16 + t] * b[j * 144 + t * 9 + tap] }
+                        }
+                        assert out[p * 16 + j] == sum
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "online attention respects grouped heads, causal text and bidirectional image spans" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.Host } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let widths: [u64; 2] = [72, 128]
+            for dim in widths {
+                let limits: [u32; 6] = [1, 2, 3, 35, 35, 35]
+                let q = tensor_series(6 * 4 * dim, 3)
+                let k = tensor_series(35 * 2 * dim, 4)
+                let v = tensor_series(35 * 2 * dim, 2)
+                let y = attention(mut gpu, q, k, v, 4, 2, dim, limits)?
+                for i in 0..6 {
+                    for h in 0..4 {
+                        let start = (i * 4 + h) * dim
+                        let sum = Vec.filled<f32>(dim, 0.0)
+                        let total: f32 = 0.0
+                        for j in 0..limits[i].to_u64() {
+                            let b = (j * 2 + h / 2) * dim
+                            let dot: f32 = 0.0
+                            for t in 0..dim { dot += q[start + t] * k[b + t] }
+                            let p = (dot / dim.to_f32().sqrt()).exp()
+                            total += p
+                            for t in 0..dim { sum[t] += p * v[b + t] }
+                        }
+                        for t in 0..dim { assert (y[start + t] - sum[t] / total).abs() < 0.0015 }
+                    }
+                }
+            }
+            let zeros = Vec.filled<f32>(20 * 768, 0.0)
+            let vals = tensor_series(20 * 768, 5)
+            let avg = attention(mut gpu, zeros, zeros, vals, 1, 1, 768, [])?
+            for j in 0..768 {
+                let sum: f32 = 0.0
+                for i in 0..20 { sum += vals[i * 768 + j] }
+                assert (avg[768 + j] - sum / 20.0).abs() < 0.0001
+            }
+        }
+    }
+}
