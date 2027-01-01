@@ -1,0 +1,57 @@
+namespace studio
+
+pub fn load_pixels(path: str) -> Pixels needs { std.sys.Fs } fails { Fault } {
+    let source = std.sys.Fs.read_regular_bounded(path, 536870912) catch {
+        std.sys.IoError { kind, .. } => fail .Invalid("Cannot read $path: ${kind.message()}")
+    }
+    let .Ok(img) = try image.decode(source.view_of(), image.Caps {}) else {
+        fail .Invalid("Cannot decode $path as an image")
+    }
+    Pixels { width: img.w.to_u64(), height: img.h.to_u64(), rgba: move img.pixels }
+}
+
+pub fn save_pixels(path: str, p: Pixels) needs { std.sys.Fs } fails { Fault } {
+    let img = image.Image { w: p.width.to_u32(), h: p.height.to_u32(), pixels: p.rgba.clone() }
+    let .Ok(bytes) = try image.png_encode(img) else { fail .Invalid("PNG encoding failed: $path") }
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() { mkdir(parent)? }
+    store(path, bytes)?
+}
+
+pub fn resize_pixels(p: Pixels, width: u64, height: u64) -> Pixels fails { Fault } {
+    let src = image.Image { w: p.width.to_u32(), h: p.height.to_u32(), pixels: p.rgba.clone() }
+    resample_image(src, width, height)?
+}
+
+priv fn resample_image(img: image.Image, width: u64, height: u64) -> Pixels fails { Fault } {
+    let .Ok(result) = try image.resample(img, width.to_u32(), height.to_u32(), .Lanczos) else {
+        fail .Invalid("Resizing failed for $width × $height")
+    }
+    Pixels { width, height, rgba: move result.pixels }
+}
+
+priv fn dimensions(resolution: u64, width: u64, height: u64) -> (u64, u64) fails { Fault } {
+    let ratio = width.to_f64() / height.to_f64()
+    let w = std.f64.sqrt(resolution.to_f64() * resolution.to_f64() * ratio)
+    let x = (w / 32.0).round_ties_even().to_u64() * 32
+    let y = (w / ratio / 32.0).round_ties_even().to_u64() * 32
+    if x == 0 || y == 0 || x * y < 65536 || x * y > 16777216 || ratio > 200.0 || ratio < 0.005 {
+        fail .Invalid("Reference would resize to $x × $y; choose a different reference resolution or crop")
+    }
+    (x, y)
+}
+
+priv fn condition_images(job: Job) -> Vec<Pixels> needs { std.sys.Fs } fails { Fault } {
+    let result: Vec<Pixels> = []
+    for path in job.references {
+        let pixels = load_pixels(path)?
+        let (w, h) = dimensions(job.resolution, pixels.width, pixels.height)?
+        if w == pixels.width && h == pixels.height {
+            result.push(move pixels)
+        } else {
+            let img = image.Image { w: pixels.width.to_u32(), h: pixels.height.to_u32(), pixels: move pixels.rgba }
+            result.push(resample_image(img, w, h)?)
+        }
+    }
+    result
+}
