@@ -1,0 +1,232 @@
+namespace studio
+
+@derive(Copy, Eq)
+priv enum DeskTab { Compose, Sampling, Models, History }
+
+@derive(Copy, Eq)
+priv enum DeskView { Welcome, Reference, Output }
+
+@derive(Copy, Eq)
+priv enum DeskPick { Reference, Mask, Model, Checkpoint, Embeddings, NegativeEmbeddings, Latents, Folder }
+
+@derive(Copy, Eq)
+priv enum DeskModal { None, Files, Detail, Exit, Overwrite }
+
+@derive(Copy, Eq)
+priv enum DeskFlag { Rgba, Cache, SaveLatents, SaveEmbeddings, Aids, Canvas, Expanded, Markup, Checker, Hidden }
+
+priv enum DeskMsg {
+    Tab(DeskTab)
+    Flip(DeskFlag)
+    Change(DeskField, str)
+    Input(ui.InputEvent, DeskGrid)
+    Insert(DeskAid)
+    ClearPrompt
+    Turbo(bool)
+    Checkpoint(u64)
+    Preset(u64)
+    Ratio(u64)
+    SwapDimensions
+    Random
+    Reference(u64)
+    Add
+    Shift(bool)
+    Remove
+    DetachMask
+    Tool(DeskTool)
+    Ink(DeskInk)
+    StrokeSize(f32)
+    Draw(ui.DragEvent)
+    Undo(bool)
+    ClearMarks
+    Pick(DeskPick)
+    Open(str)
+    Parent
+    Home
+    Go
+    Choose(str)
+    UseFolder
+    Page(u64)
+    HistoryPage(u64)
+    View(DeskView)
+    Record(u64)
+    Image(u64)
+    Restore
+    Reuse
+    CopyPath
+    Generate
+    Replace
+    Stop
+    Tick
+    Detail
+    Dismiss
+    Close
+    StopAndClose
+    Fullscreen
+}
+
+priv struct DeskBrowser {
+    purpose: DeskPick = .Reference
+    dir: str = "."
+    address: str = "."
+    search: str = ""
+    items: Vec<std.sys.DirEntry> = []
+    hidden: bool = false
+    page: u64 = 0
+    error: str = ""
+}
+
+@derive(std.Json)
+priv struct DeskLayer {
+    source: str
+    mask: str
+    sketch: DeskSketch
+}
+
+@derive(std.Json)
+priv struct DeskRecord {
+    job: Job
+    date: str
+    layers: Vec<DeskLayer> = []
+    prompt: str = ""
+    rgba: bool = false
+}
+
+priv struct DeskState {
+    executable: str
+    host: u64 = 0
+    screen: DeskView = .Welcome
+    tab: DeskTab = .Compose
+    modal: DeskModal = .None
+    browser: DeskBrowser = DeskBrowser {}
+    form: DeskForm = DeskForm {}
+    installed: [bool; 13] = [false; 13]
+    prompt: DeskPrompt = DeskPrompt {}
+    aids: bool = false
+    expanded: bool = false
+    canvas: bool = false
+    checker: bool = true
+    markup: bool = false
+    tool: DeskTool = .Circle
+    ink: DeskInk = .Red
+    thickness: f32 = 12.0
+    source: str = ""
+    refs: Vec<DeskRef> = []
+    selected: u64 = 0
+    print: ui.ImageId = ui.ImageId.none()
+    grid: ui.ImageId = ui.ImageId.none()
+    output: DeskPhoto = DeskPhoto {}
+    history: Vec<DeskRecord> = []
+    history_page: u64 = 0
+    record: u64 = 0
+    index: u64 = 0
+    pending: DeskRecord = DeskRecord { job: Job {}, date: "" }
+    folder: str = ""
+    progress: str = ""
+    note: str = ""
+    bad: bool = false
+    stopping: bool = false
+    closing: bool = false
+    started: u64 = 0
+    elapsed: u64 = 0
+}
+
+priv fn desk_set(mut s: DeskState, field: DeskField, move value: str) {
+    match field {
+        .Negative => s.form.negative = move value
+        .Checkpoint => s.form.transformer = move value
+        .Model => s.form.model = move value
+        .Source => s.source = move value
+        .Output => s.form.output = move value
+        .Steps => s.form.steps = move value
+        .Seed => s.form.seed = move value
+        .Count => s.form.count = move value
+        .Width => s.form.width = move value
+        .Height => s.form.height = move value
+        .Resolution => s.form.resolution = move value
+        .Guidance => s.form.cfg = move value
+        .Sigmas => s.form.sigmas = move value
+        .Embeddings => s.form.embeddings = move value
+        .NegativeEmbeddings => s.form.negative_embeddings = move value
+        .Latents => s.form.latents = move value
+        .Folder => s.browser.address = move value
+        .Search => {
+            s.browser.search = move value
+            s.browser.page = 0
+        }
+        .Lettering => s.form.lettering = move value
+        .Style => s.form.style = move value
+    }
+}
+
+priv fn desk_flip(mut s: DeskState, flag: DeskFlag) {
+    match flag {
+        .Rgba => s.form.rgba = !s.form.rgba
+        .Cache => s.form.cache = !s.form.cache
+        .SaveLatents => s.form.save_latents = !s.form.save_latents
+        .SaveEmbeddings => s.form.save_embeddings = !s.form.save_embeddings
+        .Aids => s.aids = !s.aids
+        .Expanded => s.expanded = !s.expanded
+        .Canvas => s.canvas = !s.canvas
+        .Checker => s.checker = !s.checker
+        .Markup => s.markup = !s.markup
+        .Hidden => {
+            s.browser.hidden = !s.browser.hidden
+            s.browser.page = 0
+        }
+    }
+}
+
+priv fn desk_note(mut s: DeskState, move message: str, bad: bool) {
+    if s.modal == .Files && bad {
+        s.browser.error = move message
+    } else {
+        s.note = move message
+        s.bad = bad
+    }
+}
+
+priv fn desk_show_ref(mut s: DeskState, ix: u64) {
+    s.selected = ix
+    s.screen = .Reference
+    s.canvas = true
+}
+
+priv fn desk_reorder(mut s: DeskState, forward: bool) {
+    let i = s.selected
+    if forward && i + 1 < s.refs.len() {
+        s.refs.swap(i, i + 1)
+        s.selected += 1
+    } else if !forward && i > 0 {
+        s.refs.swap(i, i - 1)
+        s.selected -= 1
+    }
+}
+
+priv fn desk_draw_mark(mut s: DeskState, e: ui.DragEvent) fails { Fault } {
+    if s.tool == .Mask && !desk_has_layer(s.refs[s.selected], true) && desk_slots(s.refs) >= 10 {
+        if e.kind == .Start { fail .Invalid("A separate mask needs a free reference slot. Remove one image first.") }
+        return
+    }
+    desk_drag(mut s.refs[s.selected], s.tool, s.ink, s.thickness, e)
+}
+
+priv fn desk_undo(mut s: DeskState, redo: bool) fails { Fault } {
+    let i = s.selected
+    let depth = s.refs[i].sketch.depth
+    if redo && depth < s.refs[i].sketch.marks.len() {
+        if s.refs[i].sketch.marks[depth].tool == .Mask && !desk_has_layer(s.refs[i], true) && desk_slots(s.refs) >= 10 {
+            fail .Invalid("Redoing this mask needs a free reference slot.")
+        }
+        s.refs[i].sketch.depth += 1
+    } else if !redo && depth > 0 {
+        s.refs[i].sketch.depth -= 1
+    }
+    s.refs[i].sketch.tracking = false
+}
+
+priv fn desk_elapsed(seconds: u64) -> str {
+    let minutes = seconds / 60
+    let sec = seconds % 60
+    if sec < 10 { "$minutes:0$sec" } else { "$minutes:$sec" }
+}

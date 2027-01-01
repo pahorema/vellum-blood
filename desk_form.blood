@@ -1,0 +1,185 @@
+namespace studio
+
+@derive(Copy, Eq)
+priv enum DeskField {
+    Negative, Checkpoint, Model, Source, Output, Steps, Seed, Count, Width, Height, Resolution,
+    Guidance, Sigmas, Embeddings, NegativeEmbeddings, Latents, Folder, Search, Lettering, Style
+}
+
+@derive(Copy, Eq)
+priv enum DeskAid { Identity, Product, Extract, Remove, Style, Type, Compose, Layer, Welcome }
+
+priv struct DeskForm {
+    negative: str = ""
+    turbo: bool = true
+    model: str = "weights/Qwen-Image-2.1-Turbo"
+    transformer: str = "weights/Qwen-Image-2.1-Turbo-GGUF/qwen-image-2.1-turbo-Q4_K_M.gguf"
+    width: str = "1024"
+    height: str = "1024"
+    resolution: str = "1024"
+    steps: str = "40"
+    seed: str = "42"
+    count: str = "1"
+    cfg: str = "1.0"
+    sigmas: str = ""
+    cache: bool = true
+    output: str = ""
+    embeddings: str = ""
+    negative_embeddings: str = ""
+    latents: str = ""
+    save_latents: bool = false
+    save_embeddings: bool = false
+    rgba: bool = false
+    lettering: str = ""
+    style: str = ""
+}
+
+priv fn desk_restore(j: Job) -> DeskForm {
+    let sigmas = ""
+    for value in j.sigmas {
+        if !sigmas.is_empty() { sigmas.push(", ") }
+        sigmas.push("$value")
+    }
+    DeskForm {
+        negative: j.negative.clone(), turbo: j.turbo, model: j.model.clone(), transformer: j.transformer.clone()
+        width: "${j.width}", height: "${j.height}", resolution: "${j.resolution}"
+        steps: "${j.steps}", seed: "${j.seed}", count: "${j.count}", cfg: "${j.cfg}", sigmas: move sigmas
+        cache: j.cache, embeddings: j.embeddings.clone(), negative_embeddings: j.negative_embeddings.clone()
+        latents: j.latents.clone(), save_latents: j.save_latents, save_embeddings: j.save_embeddings
+    }
+}
+
+priv fn desk_quant(ix: u64) -> str {
+    match ix {
+        0 => "Q2_K"
+        1 => "Q3_K_S"
+        2 => "Q3_K_M"
+        3 => "Q3_K_XL"
+        4 => "Q4_K_S"
+        5 => "Q4_K_M"
+        6 => "Q5_K_S"
+        7 => "Q5_K_M"
+        8 => "Q6_K"
+        9 => "Q6_K_XL"
+        10 => "Q8_0"
+        11 => "F16"
+        _ => "Safetensors"
+    }
+}
+
+priv fn desk_checkpoint(turbo: bool, ix: u64) -> str {
+    let root = if turbo { "weights/Qwen-Image-2.1-Turbo" } else { "weights/Qwen-Image-2.1" }
+    if ix == 12 { return "$root/transformer" }
+    let file = if turbo { "qwen-image-2.1-turbo" } else { "qwen-image-2.1" }
+    "$root-GGUF/$file-${desk_quant(ix)}.gguf"
+}
+
+priv fn desk_variant(mut f: DeskForm, turbo: bool) {
+    if turbo == f.turbo { return }
+    for i in 0..13 {
+        if f.transformer == desk_checkpoint(f.turbo, i) {
+            f.transformer = desk_checkpoint(turbo, i)
+            break
+        }
+    }
+    f.turbo = turbo
+}
+
+priv fn desk_ratio(ix: u64) -> (str, u64, u64) {
+    match ix {
+        0 => ("1:1", 2048, 2048)
+        1 => ("4:3", 2400, 1792)
+        2 => ("3:4", 1792, 2400)
+        3 => ("3:2", 2528, 1696)
+        4 => ("2:3", 1696, 2528)
+        5 => ("16:9", 2752, 1536)
+        6 => ("9:16", 1536, 2752)
+        _ => ("Auto", 0, 0)
+    }
+}
+
+priv fn desk_dimensions(ix: u64, resolution: u64) -> (u64, u64) {
+    let (_, w, h) = desk_ratio(ix)
+    if w == 0 { return (0, 0) }
+    // Scale the official 2K pairs, rounding each side to the nearest 32 px patch.
+    let n = std.num.min(resolution, 1_000_000_000)
+    (std.num.max(32, ((w * n + 32768) / 65536) * 32), std.num.max(32, ((h * n + 32768) / 65536) * 32))
+}
+
+priv fn desk_size(mut f: DeskForm, ix: u64, resolution: u64) {
+    let (w, h) = desk_dimensions(ix, resolution)
+    f.width = "$w"
+    f.height = "$h"
+    f.resolution = "$resolution"
+}
+
+priv fn desk_selected_ratio(f: DeskForm) -> Option<u64> {
+    let w = std.num.parse_u64(f.width) ?? return .None
+    let h = std.num.parse_u64(f.height) ?? return .None
+    let n = std.num.parse_u64(f.resolution) ?? return .None
+    for ix in 0..8 {
+        let (x, y) = desk_dimensions(ix, n)
+        if x == w && y == h { return .Some(ix) }
+    }
+    .None
+}
+
+priv fn desk_number(text: str, name: str) -> u64 fails { Fault } {
+    std.num.parse_u64(text.trim()) ?? fail .Invalid("$name must be a non-negative whole number.")
+}
+
+priv fn desk_schedule(text: str) -> Vec<f64> fails { Fault } {
+    let values: Vec<f64> = []
+    if text.trim().is_empty() { return move values }
+    for part in text.replace("\n", " ").replace("\t", " ").split(",") {
+        if part.trim().is_empty() { fail .Invalid("Missing sigma between commas.") }
+        for entry in part.split(" ") {
+            if entry.is_empty() { continue }
+            let v = std.num.parse_f64(entry) ?? fail .Invalid("Invalid sigma: $entry")
+            if !(v > 0.0 && v <= 1.0) || (!values.is_empty() && v >= values[values.len() - 1]) {
+                fail .Invalid("Sigmas must decrease from at most 1. Omit the terminal zero.")
+            }
+            values.push(v)
+        }
+    }
+    move values
+}
+
+priv fn desk_job(f: DeskForm, prompt: str, stamp: i64) -> Job fails { Fault } {
+    let cfg = std.num.parse_f64(f.cfg.trim()) ?? fail .Invalid("Enter a number for guidance.")
+    if !std.f64.is_finite(cfg) || cfg < 0.0 { fail .Invalid("Guidance must be a finite, non-negative number.") }
+    let caption = prompt.trim()
+    if caption.is_empty() && f.embeddings.trim().is_empty() { fail .Invalid("Describe an image or load prompt embeddings.") }
+    let output = f.output.trim()
+    let sigmas = desk_schedule(f.sigmas)?
+    let steps = if !sigmas.is_empty() { sigmas.len() } else if f.turbo { 8 } else { desk_number(f.steps, "Steps")? }
+    Job {
+        prompt: if f.rgba { "This is an RGBA image with transparency. $caption The image has alpha channel and the background is transparent." } else { move caption }
+        negative: f.negative.clone(), turbo: f.turbo, model: f.model.trim(), transformer: f.transformer.trim()
+        width: desk_number(f.width, "Width")?, height: desk_number(f.height, "Height")?, resolution: desk_number(f.resolution, "Resolution")?
+        steps, seed: desk_number(f.seed, "Seed")?, count: desk_number(f.count, "Count")?, cfg, sigmas: move sigmas, cache: f.cache
+        output: if output.is_empty() { "outputs/vellum-$stamp.png" } else { move output }
+        embeddings: f.embeddings.trim(), negative_embeddings: f.negative_embeddings.trim(), latents: f.latents.trim()
+        save_latents: f.save_latents, save_embeddings: f.save_embeddings
+    }
+}
+
+priv fn desk_instruction(f: DeskForm, aid: DeskAid) -> str {
+    match aid {
+        .Identity => "Keep the subject's identity from image 1: the same facial proportions, features, complexion and hairstyle."
+        .Product => "Preserve the product from image 1 exactly, including its proportions, materials, brand lettering, color and packaging. Change only the setting and lighting."
+        .Extract => "Extract the main subject from image 1 as an isolated layer. Preserve fine details, soft edges and partial transparency."
+        .Remove => "Remove the background of image 1. Keep all foreground objects in their original positions and make the background fully transparent."
+        .Compose => "Compose the subjects from the reference images in one coherent scene. Match perspective, scale, light direction and contact shadows."
+        .Layer => "Edit the subject in image 1 while retaining its transparent background and the original soft alpha edges."
+        .Type => if f.lettering.trim().is_empty() {
+            "Use a precise typographic hierarchy. Render all quoted lettering verbatim, preserving line breaks, spelling, punctuation and case. Do not invent extra text."
+        } else {
+            "Set the exact text “${f.lettering.trim()}”. Preserve every character and punctuation mark. Use legible high-contrast type with balanced spacing and no other text."
+        }
+        .Style => if f.style.trim().is_empty() {
+            "Apply the visual style of image 2 to image 1, preserving the original composition and subject identity."
+        } else { "Render in the style of ${f.style.trim()}, preserving the composition and distinctive subject details." }
+        .Welcome => "A serene alpine lake at dusk, a huge apricot sun setting between layered lilac peaks, luminous peach reflections in deep blue water. A sharp silhouette of tall pines on the shore. A graphic travel print with fine paper grain and no lettering."
+    }
+}

@@ -1,0 +1,200 @@
+namespace studio
+
+priv const DESK_BG: u32 = 0x10121a
+priv const DESK_PANEL: u32 = 0x1a1d27
+priv const DESK_INSET: u32 = 0x12151e
+priv const DESK_RAISED: u32 = 0x282c3a
+priv const DESK_BORDER: u32 = 0x363a49
+priv const DESK_TEXT: u32 = 0xf3f3fb
+priv const DESK_SOFT: u32 = 0xa9aec1
+priv const DESK_ACCENT: u32 = 0xc3b5ff
+priv const DESK_ACTIVE: u32 = 0x40395d
+priv const DESK_CORAL: u32 = 0xffab98
+priv const DESK_MINT: u32 = 0x8cdfcb
+
+@derive(Copy, Eq)
+priv enum DeskTone { Base, Quiet, Selected, Accent, Danger }
+
+priv fn desk_c(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+priv fn desk_fixed(n: f32) -> ui.Sizing { .Fixed(n) }
+priv fn desk_on(yes: bool) -> DeskTone { if yes { .Selected } else { .Base } }
+
+priv fn desk_surface(mut v: ui.View<DeskMsg>, rgb: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(desk_c(rgb)), radius })
+}
+
+priv fn desk_type(mut v: ui.View<DeskMsg>, pt: f32, face: u8, rgb: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(desk_c(rgb)), font: ui.Font.sized(pt, face) })
+}
+
+priv fn desk_label(mut v: ui.View<DeskMsg>, text: str, pt: f32, face: u8, rgb: u32) {
+    let style = desk_type(mut v, pt, face, rgb)
+    v.label_styled(text, style)
+}
+
+priv fn desk_title(mut v: ui.View<DeskMsg>, text: str) {
+    desk_label(mut v, text, 14.0, ui.FACE_SEMIBOLD, DESK_TEXT)
+}
+
+priv fn desk_sub(mut v: ui.View<DeskMsg>, text: str) {
+    desk_label(mut v, text, 12.0, ui.FACE_REGULAR, DESK_SOFT)
+}
+
+priv fn desk_copy(mut v: ui.View<DeskMsg>, key: str, text: str, rgb: u32) {
+    let style = desk_type(mut v, 12.5, ui.FACE_REGULAR, rgb)
+    v.text_box(key, text, .Fill, .Hug, style)
+}
+
+priv fn desk_rule(mut v: ui.View<DeskMsg>, key: str) {
+    let style = desk_surface(mut v, DESK_BORDER, 0.0)
+    v.rect(key, ui.Box { h: desk_fixed(1.0), style })
+}
+
+priv fn desk_button_style(mut v: ui.View<DeskMsg>, tone: DeskTone, h: f32) -> ui.StyleId {
+    let (bg, hover, ink): (u32, u32, u32) = match tone {
+        .Base => (DESK_RAISED, 0x383d50, DESK_TEXT)
+        .Quiet => (DESK_PANEL, 0x2d3141, DESK_SOFT)
+        .Selected => (DESK_ACTIVE, 0x514774, DESK_ACCENT)
+        .Accent => (DESK_ACCENT, 0xd8ceff, DESK_INSET)
+        .Danger => (0x4a2e36, 0x633942, DESK_CORAL)
+    }
+    let size: f32 = if h >= 40.0 { 15.0 } else if h >= 31.0 { 13.0 } else { 12.0 }
+    v.style(ui.Style {
+        bg: .Some(desk_c(bg)), hover_bg: .Some(desk_c(hover)), pressed_bg: .Some(desk_c(hover).mix_srgb(desk_c(DESK_TEXT), 0.09))
+        color: .Some(desk_c(ink)), radius: if h >= 40.0 { 12.0 } else { 8.0 }
+        font: ui.Font.aligned(size, ui.FACE_SEMIBOLD, .Center), text_align: .Some(.Center)
+        pad: ui.Insets.xy(3.0, 0.0), clip_children: true
+    })
+}
+
+priv fn desk_button(mut v: ui.View<DeskMsg>, key: str, title: str, width: ui.Sizing, height: f32, tone: DeskTone, move msg: DeskMsg) {
+    let style = desk_button_style(mut v, tone, height)
+    v.button_box(key, title, width, desk_fixed(height), style, move msg)
+}
+
+priv fn desk_pill(mut v: ui.View<DeskMsg>, key: str, title: str, active: bool, move msg: DeskMsg) {
+    desk_button(mut v, key, title, .Fill, 30.0, desk_on(active), move msg)
+}
+
+priv fn desk_action(mut v: ui.View<DeskMsg>, key: str, title: str, w: f32, move msg: DeskMsg) {
+    desk_button(mut v, key, title, desk_fixed(w), 30.0, .Base, move msg)
+}
+
+priv fn desk_toggle(mut v: ui.View<DeskMsg>, key: str, title: str, on: bool, flag: DeskFlag) {
+    let style = v.style(ui.Style { hover_bg: .Some(desk_c(DESK_RAISED)), radius: 8.0 })
+    v.row(key, ui.Box { h: desk_fixed(32.0), align: .Center, style }) { mut v =>
+        v.on_click(.Flip(flag))
+        v.describe_label(title)
+        v.describe_switch(on)
+        desk_label(mut v, title, 13.5, ui.FACE_MEDIUM, DESK_TEXT)
+        v.space()
+        let track = desk_surface(mut v, if on { DESK_ACCENT } else { DESK_BORDER }, 11.0)
+        v.row("switch", ui.Box { w: desk_fixed(36.0), h: desk_fixed(21.0), pad: ui.Insets.all(3.0), justify: if on { .End } else { .Start }, style: track }) { mut v =>
+            let knob = desk_surface(mut v, if on { DESK_INSET } else { DESK_SOFT }, 8.0)
+            v.rect("dot", ui.Box { w: desk_fixed(15.0), h: desk_fixed(15.0), style: knob })
+        }
+    }
+}
+
+priv fn desk_field(mut v: ui.View<DeskMsg>, key: str, label: str, value: str, field: DeskField) {
+    let style = v.style(ui.Style {
+        bg: .Some(desk_c(DESK_INSET)), border: .Some(desk_c(DESK_BORDER)), border_w: 1.0
+        hover_border: .Some(desk_c(0x606580)), pressed_border: .Some(desk_c(DESK_ACCENT))
+        color: .Some(desk_c(DESK_TEXT)), caret_ink: .Some(desk_c(DESK_ACCENT))
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR), radius: 8.0, pad: ui.Insets.xy(9.0, 0.0)
+    })
+    v.field(key, label, value, ui.FieldSpec { style }) { move text => DeskMsg.Change(field, move text) }
+    if field == .Source { v.on_key(.Enter, ui.Mods {}, .Add) }
+    if field == .Folder { v.on_key(.Enter, ui.Mods {}, .Go) }
+}
+
+priv fn desk_labeled(mut v: ui.View<DeskMsg>, key: str, label: str, value: str, field: DeskField) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        desk_sub(mut v, label)
+        desk_field(mut v, "value", label, value, field)
+    }
+}
+
+priv fn desk_path_input(mut v: ui.View<DeskMsg>, key: str, title: str, value: str, field: DeskField, purpose: DeskPick) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        desk_sub(mut v, title)
+        v.row("entry", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+            desk_field(mut v, "path", title, value, field)
+            desk_action(mut v, "browse", "Browse", 66.0, .Pick(purpose))
+        }
+    }
+}
+
+priv fn desk_ellipsis(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = text.floor_char_boundary(limit)
+    "${text[0..end]}…"
+}
+
+priv fn desk_tail(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let start = text.floor_char_boundary(text.len() - limit)
+    "…${text[start..text.len()]}"
+}
+
+priv fn desk_prompt_row(mut v: ui.View<DeskMsg>, p: DeskPrompt, line: DeskLine, i: u64, caret: bool, cell: f32, style: ui.StyleId) {
+    let s: view str = p.doc.text()
+    v.stack_ix(i, ui.Box { h: desk_fixed(20.0) }) { mut v =>
+        let a = std.num.max(p.selection.start(), line.start)
+        let b = std.num.min(p.selection.end(), line.end)
+        if a < b && p.focus {
+            let left = std.text.str_width_range(s, line.start, a).to_f32() * cell
+            let width = std.text.str_width_range(s, a, b).to_f32() * cell
+            v.row("selection", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("left", desk_fixed(left), .Fill)
+                let selected = desk_surface(mut v, 0x594e84, 2.0)
+                v.rect("range", ui.Box { w: desk_fixed(width), h: .Fill, style: selected })
+            }
+        }
+        if line.end > line.start { v.text_box("line", s[line.start..line.end], .Fill, .Fill, style) }
+        if p.focus && caret {
+            let x = std.text.str_width_range(s, line.start, p.selection.caret).to_f32() * cell
+            v.row("cursor", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.spacer("offset", desk_fixed(x), .Fill)
+                let accent = desk_surface(mut v, DESK_ACCENT, 0.0)
+                v.rect("bar", ui.Box { w: desk_fixed(1.5), h: desk_fixed(17.0), style: accent })
+                if !p.preedit.is_empty() { desk_label(mut v, p.preedit, 13.0, ui.FACE_MONO, DESK_ACCENT) }
+            }
+        }
+    }
+}
+
+priv fn desk_prompt_view(mut v: ui.View<DeskMsg>, p: DeskPrompt, width: f32, rows: u64, editing: bool) {
+    let font = ui.Font.sized(13.5, ui.FACE_MONO)
+    let cell = std.num.max(6.0, v.measure_text("0000000000", font) / 10.0)
+    let grid = DeskGrid { cols: std.num.max(4.0, (width - 30.0) / cell).to_u64(), rows, cell }
+    let lines = desk_wrap(p.doc.text(), grid.cols)
+    let start = desk_scroll_top(p, lines, rows)
+    let caret = desk_caret_line(lines, p.selection.caret)
+    let style = v.style(ui.Style {
+        radius: 12.0, bg: .Some(desk_c(DESK_INSET)), border_w: 1.0, clip_children: true
+        border: .Some(desk_c(if p.focus { DESK_ACCENT } else { DESK_BORDER }))
+    })
+    v.col("prompt", ui.Box { h: desk_fixed(20.0 * rows.to_f32() + 22.0), pad: ui.Insets.xy(12.0, 10.0), style }) { mut v =>
+        if p.doc.len() == 0 && !p.focus {
+            desk_copy(mut v, "hint", if editing { "Describe the change. Refer to image 1, image 2…" } else { "Describe the image you want to make…" }, DESK_SOFT)
+        } else {
+            let line_style = v.style(ui.Style { color: .Some(desk_c(DESK_TEXT)), font, skip_text_measure: true })
+            for i in start..std.num.min(lines.len(), start + rows) {
+                desk_prompt_row(mut v, p, lines[i], i, i == caret, cell, line_style)
+            }
+        }
+    }
+    v.describe_label("Prompt")
+    let scroll = lines.len() > rows
+    v.on_input { move e =>
+        let take = match e.kind {
+            .Down { button: .Left, .. } | .Up { .. } | .Cancel | .Composing { .. } | .Text { .. } | .Focus | .Blur => true
+            .Move => p.dragging
+            .Wheel { .. } => scroll
+            .Key { key, .. } => !(key is .Tab | .Escape | .F { .. }) && !(key == .Enter && (e.mods.ctrl || e.mods.cmd))
+            _ => false
+        }
+        if take { .Send(DeskMsg.Input(move e, grid)) } else { .Pass }
+    }
+}
