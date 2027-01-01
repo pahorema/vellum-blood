@@ -24,6 +24,16 @@ test "desk custom schedule and checkpoint isolation" {
     }
 }
 
+test "restoring Turbo does not transfer its eight-step schedule to Standard" {
+    let turbo = desk_job(DeskForm {}, "A lighthouse", 1)?
+    let form = desk_restore(turbo)
+    desk_variant(mut form, false)
+    let standard = desk_job(form, "A lighthouse", 2)?
+    assert !standard.turbo && schedule(standard, 4096)?.len() == 41
+    let custom = desk_restore(Job { turbo: false, steps: 27 })
+    assert custom.steps == "27"
+}
+
 test "desk progress counts completed steps across a multi-image batch" {
     assert desk_fraction("Image 1/2 · step 1/8", 0.0) == 0.0
     assert desk_fraction("Image 2/2 · step 3/8 · guidance", 0.0) == 0.625

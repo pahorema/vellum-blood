@@ -53,7 +53,8 @@ priv fn desk_restore(j: Job) -> DeskForm {
         negative: j.negative.clone(), turbo: j.turbo, model: j.model.clone(), transformer: j.transformer.clone()
         adapters, prompt_batch: !j.more_prompts.is_empty()
         width: "${j.width}", height: "${j.height}", resolution: "${j.resolution}"
-        steps: "${j.steps}", seed: "${j.seed}", count: "${j.count}", cfg: "${j.cfg}", sigmas: move sigmas
+        steps: if j.turbo || !j.sigmas.is_empty() { "40" } else { "${j.steps}" }
+        seed: "${j.seed}", count: "${j.count}", cfg: "${j.cfg}", sigmas: move sigmas
         cache: j.cache, embeddings: j.embeddings.clone(), negative_embeddings: j.negative_embeddings.clone()
         latents: j.latents.clone(), save_latents: j.save_latents, save_embeddings: j.save_embeddings
     }

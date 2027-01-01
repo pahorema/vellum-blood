@@ -21,7 +21,7 @@ build/vellum: $(wildcard src/*.blood src/*/*.blood) package.blood package.lock t
 
 build/vellum.desktop: assets/vellum.svg Makefile
 	mkdir -p build
-	printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Vellum' 'Comment=Local image generation and editing' 'Exec="$(CURDIR)/build/vellum"' 'Path=$(CURDIR)' 'Icon=$(CURDIR)/assets/vellum.svg' 'Terminal=false' 'Categories=Graphics;RasterGraphics;' 'StartupWMClass=vellum' > $@
+	printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Vellum' 'Comment=Local image generation and editing' 'Exec="$(CURDIR)/build/vellum"' 'Path=$(CURDIR)' 'Icon=$(CURDIR)/assets/vellum.svg' 'Terminal=false' 'Categories=Graphics;2DGraphics;RasterGraphics;' 'StartupWMClass=vellum' > $@
 
 XDG_DATA_HOME ?= $(HOME)/.local/share
 install: all
