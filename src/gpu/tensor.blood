@@ -84,10 +84,20 @@ priv struct Matrix {
 
 priv fn blocks(n: u64, size: u64) -> u64 { (n + size - 1) / size }
 
-priv fn submit_matrix(mut gpu: Gpu, spec: Matrix, a: [f32], b: [u8], c: [f32], mut dst: [f32])
-    needs { Vk, std.Unsafe } fails { Fault } {
+priv struct MatrixPlan {
+    key: str
+    pack_key: str
+    shader: str
+    prepare: str
+    grid: VkGrid
+    prepare_grid: u64
+    bytes: u64
+    params: [u32; 11]
+}
+
+priv fn matrix_plan(gpu: Gpu, spec: Matrix) -> MatrixPlan {
     let conv = spec.channels > 0
-    let na = if conv { a.len() / 8 } else { blocks(spec.m, 16) * spec.k * 2 }
+    let na = if conv { spec.width * spec.height * spec.channels / 8 } else { blocks(spec.m, 16) * spec.k * 2 }
     let nb = blocks(spec.n, 16) * spec.k * 2
     let scale: f32 = if spec.norm_silu { spec.channels.to_f32().sqrt() } else { 0.0 }
     let params: [u32; 11] = [
@@ -98,12 +108,18 @@ priv fn submit_matrix(mut gpu: Gpu, spec: Matrix, a: [f32], b: [u8], c: [f32], m
     let key = if conv { "conv3" } else { "gemm" }
     let pack_key = if spec.norm_silu { "pack-silu-${spec.kind}" } else if spec.swiglu { "pack-gated-${spec.kind}" } else { "pack-${spec.kind}" }
     let input_lanes = if spec.norm_silu { spec.width * spec.height * 32 } else { na }
-    let grid = if conv { VkGrid { x: blocks(spec.n, 64), y: blocks(spec.m, 64) } } else { dense_grid(spec.m, spec.n) }
+    let grid = dense_grid(spec.m, spec.n)
     let shader = if gpu.pipelines.contains(key) { "" } else if conv { convolution_program() } else { dense_program(false) }
     let prepare = if gpu.pipelines.contains(pack_key) { "" } else { pack_program(spec.kind, spec.norm_silu, spec.swiglu) }
-    gpu.packed(key, shader, a, b, c, mut dst, params,
-        grid.x, grid.y, grid.z,
-        pack_key, prepare, (na + nb) * 16, blocks(input_lanes + nb, 128))?
+    MatrixPlan { key, pack_key, shader, prepare, grid, params, bytes: (na + nb) * 16, prepare_grid: blocks(input_lanes + nb, 128) }
+}
+
+priv fn submit_matrix(mut gpu: Gpu, spec: Matrix, a: [f32], b: [u8], c: [f32], mut dst: [f32])
+    needs { Vk, std.Unsafe } fails { Fault } {
+    let plan = matrix_plan(gpu, spec)
+    gpu.packed(plan.key, plan.shader, a, b, c, mut dst, plan.params,
+        plan.grid.x, plan.grid.y, plan.grid.z,
+        plan.pack_key, plan.prepare, plan.bytes, plan.prepare_grid)?
 }
 
 // Keep a dispatch below the watchdog and limit temporary storage even for
