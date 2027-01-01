@@ -1,0 +1,84 @@
+namespace studio
+
+priv fn say_line(text: str) needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => fail .Invalid("Cannot write output") }
+}
+
+priv fn worker(dir: str) -> u8 needs { Vk, Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { Fault } {
+    let outcome = try run_job(dir)
+    let status = match outcome {
+        .Ok(path) => "Done: $path"
+        .Err(reason) => "Error: ${describe(reason)}"
+    }
+    store("$dir/result", status)?
+    say_line(status)?
+    if outcome.is_ok() { 0 } else { 1 }
+}
+
+priv fn cli(args: [str]) -> u8
+    needs { Vk, Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { Fault } {
+    if args.len() == 1 {
+        match args[0] {
+            "--template" => say_line(std.json.encode_pretty(Job {}))?
+            "--bench" => performance()?
+            "--help" | "-h" => say_line("Vellum · local image studio\n  vellum                    open desktop\n  vellum --template         print default render JSON\n  vellum --render FILE      render a request in the foreground\n  vellum --bench            measure native GPU kernels\n  vellum --inspect PATH     inspect a DiT file or directory")?
+            _ => fail .Invalid("Unknown option. Run vellum --help")
+        }
+        return 0
+    }
+    if args.len() == 2 {
+        match args[0] {
+            "--worker" => {
+                if !args[1].starts_with(".studio/") || args[1][8..].contains("/") || args[1].contains("..") {
+                    fail .Invalid("Invalid job directory")
+                }
+                return worker(args[1])?
+            }
+            "--render" => {
+                let request = fetch_text(args[1])?
+                let dir = new_job_folder()?
+                store("$dir/request.json", request)?
+                say_line("Render details: $dir")?
+                return worker(dir)?
+            }
+            "--inspect" => {
+                let weights = Weights.open(args[1])?
+                defer Weights.close(move weights)
+                let layers: u64 = 0
+                let sizes = Map.new<u64, u64>()
+                for i in 0..32 {
+                    let name = "transformer_blocks.$i.attn.to_q.weight"
+                    if weights.has(name) {
+                        let k = weights.kind(name)?
+                        let n = sizes.lookup(k) ?? 0
+                        sizes.insert(k, n + 1)
+                        layers += 1
+                    }
+                }
+                if layers != 32 { fail .Model("Expected 32 Qwen-Image-2.1 layers; found $layers") }
+                say_line("$layers transformer blocks · ${weights.shape("img_in.weight")?} input projection")?
+                for k in sizes.keys_view() { say_line("GGML type $k: ${sizes.lookup(k) ?? 0} query projections")? }
+                return 0
+            }
+            _ => fail .Invalid("Unknown option. Run vellum --help")
+        }
+    }
+    fail .Invalid("Run vellum --help for usage")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, WorkerHost, ui.WindowHost } {
+        let args = std.os.args()
+        if args.is_empty() {
+            return desktop("/proc/self/exe")
+        }
+        provide { std.Unsafe } {
+            provide { Vk, Disk, std.tasks.PoolTasks } {
+                cli(args) catch { reason => {
+                    std.sys.Stdio.eprintln("Vellum: ${describe(reason)}")
+                    1
+                } }
+            }
+        }
+    }
+}
