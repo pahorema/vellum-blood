@@ -1,0 +1,22 @@
+namespace studio
+
+test "unmasked 128-channel attention matches full bounds across partial query and key tiles" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.Host } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            // The final workgroup has only one active subgroup. Exercise
+            // missing, partial and complete second halves of its K/V stripe.
+            let q = tensor_series(73 * 4 * 128, 7)
+            let lengths: [u64; 3] = [33, 59, 64]
+            for n in lengths {
+                let k = tensor_series(n * 2 * 128, 3)
+                let v = tensor_series(n * 2 * 128, 5)
+                let limits = Vec.filled<u32>(73, n.to_u32())
+                let bounded = attention(mut gpu, q, k, v, 4, 2, 128, limits)?
+                let full = attention(mut gpu, q, k, v, 4, 2, 128, [])?
+                assert full == bounded
+            }
+        }
+    }
+}

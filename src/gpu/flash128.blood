@@ -1,0 +1,143 @@
+namespace studio
+
+// Four subgroups each handle 16 queries. Cooperatively staging each 32-key
+// stripe cuts K/V traffic by four. Keep two Q fragments live; parking the
+// other six in shared memory leaves room for the 64 FP32 outputs per lane.
+priv fn flash128_grid(rows: u64, heads: u64) -> VkGrid {
+    VkGrid { x: blocks(rows, 64), y: heads }
+}
+
+priv fn flash128_program() -> str {
+    let source = matrix_prelude()
+    source.push("""
+
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=128) in;
+layout(binding=1,std430) readonly buffer Fragments { uvec4 src[]; };
+layout(binding=3,std430) writeonly buffer Output { vec4 outputData[]; };
+layout(push_constant) uniform Params { uint M,N,H,G,first,triangle; float scale; uint width,Qsize,Ksize; };
+shared uvec4 stash[6*128];
+shared uvec4 kv[2*512];
+uint narrow(float x) {
+    uint b=floatBitsToUint(x);
+    return (b+32767u+((b>>16)&1u))>>16;
+}
+void main() {
+    uint lane=gl_SubgroupInvocationID,id=gl_LocalInvocationIndex;
+    uint start=gl_WorkGroupID.x*64u+gl_SubgroupID*16u;
+    uint h=gl_WorkGroupID.y,g=h/(H/G),r=laneRow(lane),c=laneCol(lane);
+    uint blocks=(N+15u)>>4;
+    // Even an unused subgroup in the last workgroup must load its part of K/V.
+    uint qoff=2u*Ksize+(h*((M+15u)>>4)+(min(start,M-1u)>>4))*256u+lane;
+    uint koff=g*blocks*256u+id;
+    Left query[2]; Acc acc[8];
+    [[unroll]] for(int t=0;t<8;t++) {
+        acc[t]=Acc(0.);
+        uvec4 words=src[qoff+uint(t)*32u];
+        if(t<2) { DECODE(query[t],words) }
+        else stash[id+uint(t-2)*128u]=words;
+    }
+    float hi[2]={-3.402823e38,-3.402823e38}, sum[2]={0.,0.};
+    for(uint step0=0u;step0<N;step0+=32u) {
+        // Fetch ahead of the barrier protecting the previous iteration's V.
+        uvec4 keys[4],values[4];
+        [[unroll]] for(int i=0;i<4;i++) {
+            // Reuse the first tile when there is no second one. Its extra
+            // scores are masked below, as are partial 16-row tiles.
+            uint idx=koff+step0*16u+uint(i)*128u-(i>=2 && step0+16u>=N ? 256u : 0u);
+            keys[i]=src[idx];
+            values[i]=src[Ksize+idx];
+        }
+        barrier();
+        [[unroll]] for(int i=0;i<4;i++) {
+            kv[id+uint(i)*128u]=keys[i];
+            kv[512u+id+uint(i)*128u]=values[i];
+        }
+        barrier();
+        Acc s[2];
+        s[0]=Acc(0.); s[1]=Acc(0.);
+        [[unroll]] for(int t=0;t<8;t++) {
+            Left qq;
+            if(t<2) qq=query[t];
+            else {
+                uvec4 qw=stash[id+uint(t-2)*128u];
+                DECODE(qq,qw)
+            }
+            [[unroll]] for(int b=0;b<2;b++) {
+                Right kk;
+                uvec4 words=kv[lane+uint(b*8+t)*32u];
+                DECODE(kk,words)
+                s[b]=coopMatMulAdd(qq,kk,s[b]);
+            }
+        }
+        [[unroll]] for(int b=0;b<2;b++) {
+            [[unroll]] for(int i=0;i<8;i++) s[b][i]*=scale;
+        }
+        if(step0+32u>N) {
+            [[unroll]] for(int b=0;b<2;b++) {
+                [[unroll]] for(int i=0;i<4;i++) {
+                    if(step0+c+uint(16*b+i)>=N) {
+                        s[b][i]=-3.402823e38;
+                        s[b][4+i]=-3.402823e38;
+                    }
+                }
+            }
+        }
+        [[unroll]] for(int j=0;j<2;j++) {
+            float top=hi[j];
+            [[unroll]] for(int b=0;b<2;b++) {
+                [[unroll]] for(int i=0;i<4;i++) top=max(top,s[b][4*j+i]);
+            }
+            top=max(top,subgroupShuffleXor(top,1u));
+            top=max(top,subgroupShuffleXor(top,8u));
+            float alpha=exp(hi[j]-top),mass=0.; hi[j]=top;
+            [[unroll]] for(int b=0;b<2;b++) {
+                [[unroll]] for(int i=0;i<4;i++) {
+                    float p=exp(s[b][4*j+i]-top);
+                    s[b][4*j+i]=p;
+                    mass+=p;
+                }
+            }
+            mass+=subgroupShuffleXor(mass,1u);
+            mass+=subgroupShuffleXor(mass,8u);
+            sum[j]=sum[j]*alpha+mass;
+            [[unroll]] for(int t=0;t<8;t++) {
+                [[unroll]] for(int i=0;i<4;i++) acc[t][4*j+i]*=alpha;
+            }
+        }
+        [[unroll]] for(int b=0;b<2;b++) {
+            // Acc has four consecutive columns, Left has four even or odd
+            // columns. Exchange pairs across bit 0, then swap bits 0 and 3.
+            Left p;
+            bool a=(lane&1u)!=0u, d=(lane&8u)!=0u;
+            [[unroll]] for(int j=0;j<2;j++) {
+                uint even=narrow(s[b][4*j])|(narrow(s[b][4*j+2])<<16);
+                uint odd=narrow(s[b][4*j+1])|(narrow(s[b][4*j+3])<<16);
+                uint other=subgroupShuffleXor(a?even:odd,1u);
+                uint lo=a?other:even, hiPair=a?odd:other;
+                uint lo9=subgroupShuffleXor(lo,9u), hi9=subgroupShuffleXor(hiPair,9u);
+                uint x=a==d?lo:lo9, y=a==d?hiPair:hi9;
+                p[4*j]=BF(x); p[4*j+1]=BF(x>>16);
+                p[4*j+2]=BF(y); p[4*j+3]=BF(y>>16);
+            }
+            [[unroll]] for(int t=0;t<8;t++) {
+                Right vv;
+                uvec4 words=kv[512u+lane+uint(b*8+t)*32u];
+                DECODE(vv,words)
+                acc[t]=coopMatMulAdd(p,vv,acc[t]);
+            }
+        }
+    }
+    [[unroll]] for(int t=0;t<8;t++) {
+        [[unroll]] for(int j=0;j<2;j++) {
+            uint row=start+r+uint(j),ch=uint(t*16)+c;
+            if(row<M) {
+                vec4 result=vec4(acc[t][4*j],acc[t][4*j+1],acc[t][4*j+2],acc[t][4*j+3]);
+                outputData[(row*H+h)*32u+(ch>>2)]=result/sum[j];
+            }
+        }
+    }
+}
+""")
+    source
+}

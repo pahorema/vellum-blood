@@ -227,8 +227,9 @@ pub fn attention(mut gpu: Gpu, q: [f32], k: [f32], v: [f32], heads: u64, kv_head
     if dim > 128 || (!limits.is_empty() && limits.len() != m) { fail .Invalid("Attention shape or mask is invalid") }
     let result = Vec.filled<f32>(q.len(), 0.0)
     let scale = std.f32.to_bits(1.0 / std.f32.sqrt(dim.to_f32()))
-    let key = "flash-$dim"
-    let program = if gpu.pipelines.contains(key) { "" } else { attention_program(dim) }
+    let tiled = dim == 128 && limits.is_empty()
+    let key = if tiled { "flash128" } else { "flash-$dim" }
+    let program = if gpu.pipelines.contains(key) { "" } else if tiled { flash128_program() } else { attention_program(dim) }
     let pitch = blocks(dim, 16) * 32
     let ksize = blocks(n, 16) * kv_heads * pitch
     let max_rows = std.num.max<u64>(64, std.num.min<u64>(100663296 / d, 80000000000 / (d * n)) / 64 * 64)
@@ -250,8 +251,9 @@ pub fn attention(mut gpu: Gpu, q: [f32], k: [f32], v: [f32], heads: u64, kv_head
         let qsize = blocks(stop - at, 16) * heads * pitch
         let total = if at == 0 { qsize + 2 * ksize } else { qsize }
         let params: [u32; 10] = [(stop - at).to_u32(), n.to_u32(), heads.to_u32(), kv_heads.to_u32(), first.to_u32(), delta.to_u32(), scale, dim.to_u32(), qsize.to_u32(), ksize.to_u32()]
+        let grid = if tiled { flash128_grid(stop - at, heads) } else { VkGrid { x: blocks(stop - at, 64), y: heads } }
         vk_run(mut gpu, key, program, q[at * d..stop * d], [], k, v, mut result.slice_mut(at * d, stop * d),
-            params, VkGrid { x: blocks(stop - at, 64), y: heads }, "pack-attention", pack_attention_program(), capacity * 16, blocks(total, 128), at != 0)?
+            params, grid, "pack-attention", pack_attention_program(), capacity * 16, blocks(total, 128), at != 0)?
         at = stop
     }
     result
