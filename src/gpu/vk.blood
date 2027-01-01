@@ -14,6 +14,7 @@ priv struct VkSlot {
     address: u64 = 0
     capacity: u64 = 0
     range: u64 = 0
+    offset: u64 = 0
 }
 
 // A single owner submits and waits before reusing descriptors or mapped RAM.
@@ -43,6 +44,8 @@ pub struct Gpu {
     priv c: VkSlot = VkSlot {}
     priv output: VkSlot = VkSlot {}
     priv packed: VkSlot = VkSlot {}
+    priv filter: VkSlot = VkSlot {}
+    priv constants: VkSlot = VkSlot {}
     priv lost: bool = false
     priv cancel_path: str = ""
     priv next_poll: u64 = 0
@@ -75,6 +78,8 @@ pub fn Gpu.close(move g: Gpu) needs { Vk } {
         for pipeline in g.pipelines.values_view() { Vk.destroy_pipeline(d, pipeline, 0) }
         if g.layout != 0 { Vk.destroy_pipeline_layout(d, g.layout, 0) }
         if g.set_layout != 0 { Vk.destroy_set_layout(d, g.set_layout, 0) }
+        vk_free_slot(d, g.constants)
+        vk_free_slot(d, g.filter)
         vk_free_slot(d, g.packed)
         vk_free_slot(d, g.output)
         vk_free_slot(d, g.c)
@@ -148,17 +153,17 @@ priv fn vk_upload(slot: VkSlot, values: [f32]) needs { Vk, std.Unsafe } {
 
 priv fn vk_descriptor(p: u64, slot: VkSlot) needs { std.Unsafe } {
     vk_put64(p, 0, slot.buffer)
-    vk_put64(p, 8, 0)
+    vk_put64(p, 8, slot.offset)
     vk_put64(p, 16, slot.range)
 }
 
-priv fn vk_bindings(g: Gpu, set: u64, b: VkSlot, output: VkSlot) needs { Vk, std.Unsafe } {
+priv fn vk_bindings(g: Gpu, set: u64, a: VkSlot, b: VkSlot, c: VkSlot, output: VkSlot) needs { Vk, std.Unsafe } {
     // One write spans four compatible consecutive bindings (Vulkan descriptor
     // write rollover). The exact logical range, not bucket capacity, is visible.
     let p = g.scratch.base
-    vk_descriptor(p, g.a)
+    vk_descriptor(p, a)
     vk_descriptor(p + 24, b)
-    vk_descriptor(p + 48, g.c)
+    vk_descriptor(p + 48, c)
     vk_descriptor(p + 72, output)
     Vk.update_set(g.device, 1, VkDescriptorWrite { set, buffers: p }, 0, 0)
 }
@@ -177,12 +182,6 @@ priv fn vk_record(g: Gpu, pipeline: u64, set: u64, grid: VkGrid) needs { Vk } {
 
 priv fn vk_submit(mut g: Gpu, pipeline: u64, grid: VkGrid, params: [u32], prepare: u64, prepare_grid: VkGrid) needs { Vk, std.Unsafe } fails { Fault } {
     let p = g.scratch.base
-    if prepare != 0 {
-        vk_bindings(g, g.prepare_set, g.b, g.packed)
-        vk_bindings(g, g.set, g.packed, g.output)
-    } else {
-        vk_bindings(g, g.set, g.b, g.output)
-    }
     // RESET_COMMAND_BUFFER permits an implicit reset on begin. Both passes
     // share one layout, so push constants remain valid across the barrier.
     let cmd = g.command
@@ -194,9 +193,9 @@ priv fn vk_submit(mut g: Gpu, pipeline: u64, grid: VkGrid, params: [u32], prepar
         Vk.barrier(cmd, 0x800, 0x800, 0, 1, VkMemoryBarrier { dst: 0x20 }, 0, 0, 0, 0)
     }
     vk_record(g, pipeline, p + 96, grid)
-    // COMPUTE_SHADER / SHADER_WRITE -> HOST / HOST_READ. Coherent memory
-    // needs no flush on submission and no invalidate after fence completion.
-    Vk.barrier(cmd, 0x800, 0x4000, 0, 1, VkMemoryBarrier { dst: 0x2000 }, 0, 0, 0, 0)
+    // Subsequent projections can consume storage directly or read it back
+    // through the coherent mapping. Cover both without a CPU round trip.
+    Vk.barrier(cmd, 0x800, 0x4800, 0, 1, VkMemoryBarrier { dst: 0x2060 }, 0, 0, 0, 0)
     vk_result(Vk.end(cmd), "End compute commands")?
     vk_result(Vk.reset_fences(g.device, 1, p + 120), "Reset compute fence")?
     g.lost = true
@@ -236,6 +235,12 @@ priv fn vk_run(mut g: Gpu, key: str, shader: str, a: [f32], b: [u8], k: [f32], c
     if !reuse_kv {
         if b.is_empty() { vk_upload(g.b, k) } else { let _ = Vk.upload(g.b.address, b) }
         vk_upload(g.c, c)
+    }
+    if prepare != 0 {
+        vk_bindings(g, g.prepare_set, g.a, g.b, g.c, g.packed)
+        vk_bindings(g, g.set, g.a, g.packed, g.c, g.output)
+    } else {
+        vk_bindings(g, g.set, g.a, g.b, g.c, g.output)
     }
     vk_submit(mut g, pipeline, grid, params, prepare, pre_grid)?
     let _ = Vk.download(mut out, g.output.address, g.output.range)

@@ -74,6 +74,7 @@ pub extern service Vk {
     fn upload(dst: u64, src: [u8]) -> u64 = "memcpy"
     fn upload_floats(dst: u64, @ptr src: [f32], bytes: u64) -> u64 = "memcpy"
     fn download(@ptr mut dst: [f32], src: u64, bytes: u64) -> u64 = "memcpy"
+    fn download_bytes(@ptr mut dst: [u8], src: u64, bytes: u64) -> u64 = "memcpy"
 }
 
 priv const VK_COMPUTE: u32 = 0x20
