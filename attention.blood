@@ -1,5 +1,41 @@
 namespace studio
 
+// Head-major, fragment-major storage exposes each group's 16-byte operand
+// with one load. Transpose K while packing and pad incomplete tokens with 0.
+priv fn pack_attention_program() -> str {
+    """
+#version 460
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Query { float q[]; };
+layout(binding=1,std430) readonly buffer Key { float k[]; };
+layout(binding=2,std430) readonly buffer Value { float v[]; };
+layout(binding=3,std430) writeonly buffer Packed { uvec4 dst[]; };
+layout(push_constant) uniform Params { uint M,N,H,G,first,triangle; float scale; uint D,Qsize,Ksize; };
+uint narrow(float x) { uint u=floatBitsToUint(x); return (u+32767u+((u>>16)&1u))>>16; }
+void main() {
+    uint id=gl_GlobalInvocationID.x;
+    if(id>=Qsize+2u*Ksize) return;
+    bool query=id<Qsize, key=!query && id<Qsize+Ksize;
+    uint nr=query?M:N, nh=query?H:G, extent=(nr+15u)/16u;
+    uint tile=(query?id:key?id-Qsize:id-Qsize-Ksize)>>5;
+    uint depth=(D+15u)/16u;
+    uint ch=tile%depth*16u,row=tile/depth%extent*16u,h=tile/depth/extent;
+    uint l=id&31u, r=(l&6u)|((l>>1u)&8u), c=(l&8u)|((l&1u)<<2u);
+    uvec4 packed=uvec4(0u);
+    for(uint i=0u;i<8u;i++) {
+        uint j=r+(i>>2),t=c+i%4u;
+        uint a=row+(key?t:j);
+        uint b=ch+(query?(l&1u)*8u+((l>>3)&1u)+i%4u*2u:key?j:t);
+        uint src=(a*nh+h)*D+b;
+        float value=0.;
+        if(a<nr && b<D) value=query?q[src]:key?k[src]:v[src];
+        packed[i>>1]|=narrow(value)<<((i&1u)*16u);
+    }
+    dst[query?id+2u*Ksize:id-Qsize]=packed;
+}
+"""
+}
+
 // A subgroup keeps 16 rows of online softmax state in registers. Four lanes
 // cover each row on G17. Only the probability tiles pass through shared RAM.
 // This also works for Qwen3-VL's 72-channel heads: pad the last tile to 80.
@@ -12,11 +48,9 @@ priv fn attention_program(dim: u64) -> str {
 #define T $tiles
 #define D ${dim}u
 layout(local_size_x=128) in;
-layout(binding=0,std430) readonly buffer Query { float q[]; };
-layout(binding=1,std430) readonly buffer Key { float k[]; };
-layout(binding=2,std430) readonly buffer Value { float v[]; };
+layout(binding=1,std430) readonly buffer Fragments { uvec4 src[]; };
 layout(binding=3,std430) writeonly buffer Output { float outputData[]; };
-layout(push_constant) uniform Params { uint M,N,H,G,first,triangle; float scale; };
+layout(push_constant) uniform Params { uint M,N,H,G,first,triangle; float scale; uint width,Qsize,Ksize; };
 shared bfloat16_t prob[4*16*32];
 bfloat16_t narrow(float x) {
     uint b=floatBitsToUint(x);
@@ -28,15 +62,15 @@ void main() {
     if(start>=M) return;
     uint h=gl_WorkGroupID.y,g=h/(H/G),r=laneRow(lane),c=laneCol(lane);
     uint slot=gl_SubgroupID*512u;
-    uint end=triangle!=0u?min(N,first+start+15u):N;
+    uint end=min(N,first+triangle*(start+15u));
+    uint qoff=2u*Ksize+(h*((M+15u)>>4)+(start>>4))*T*32u+lane;
+    uint blocks=(N+15u)>>4;
+    uint koff=g*blocks*T*32u+lane;
     Left query[T]; Acc acc[T];
     [[unroll]] for(int t=0;t<T;t++) {
         acc[t]=Acc(0.);
-        [[unroll]] for(int i=0;i<8;i++) {
-            uint row=min(M-1u,start+r+uint(i/4));
-            uint ch=uint(t*16)+(lane&1u)*8u+((lane>>3)&1u)+uint(i%4)*2u;
-            query[t][i]=narrow(ch<D?q[(row*H+h)*D+ch]:0.);
-        }
+        uvec4 words=src[qoff+uint(t)*32u];
+        DECODE(query[t],words)
     }
     float hi[2]={-3.402823e38,-3.402823e38}, sum[2]={0.,0.};
     for(uint step0=0u;step0<end;step0+=32u) {
@@ -45,17 +79,15 @@ void main() {
             s[b]=Acc(0.);
             [[unroll]] for(int t=0;t<T;t++) {
                 Right kk;
-                [[unroll]] for(int i=0;i<8;i++) {
-                    uint token=min(N-1u,step0+uint(b*16)+c+uint(i%4));
-                    uint ch=uint(t*16)+r+uint(i/4);
-                    kk[i]=narrow(ch<D?k[(token*G+g)*D+ch]:0.);
-                }
+                uint tile=min((step0>>4)+uint(b),blocks-1u);
+                uvec4 words=src[koff+(tile*T+uint(t))*32u];
+                DECODE(kk,words)
                 s[b]=coopMatMulAdd(query[t],kk,s[b]);
             }
         }
         [[unroll]] for(int j=0;j<2;j++) {
             uint row=r+uint(j);
-            uint bound=triangle!=0u?min(N,first+start+row):N;
+            uint bound=min(N,first+triangle*(start+row));
             float top=hi[j];
             [[unroll]] for(int b=0;b<2;b++) {
                 [[unroll]] for(int i=0;i<4;i++) {
@@ -88,11 +120,9 @@ void main() {
             coopMatLoad(p,prob,slot+uint(b*16),32u,gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for(int t=0;t<T;t++) {
                 Right vv;
-                [[unroll]] for(int i=0;i<8;i++) {
-                    uint token=min(N-1u,step0+uint(b*16)+r+uint(i/4));
-                    uint ch=uint(t*16)+c+uint(i%4);
-                    vv[i]=narrow(ch<D?v[(token*G+g)*D+ch]:0.);
-                }
+                uint tile=min((step0>>4)+uint(b),blocks-1u);
+                uvec4 words=src[Ksize+koff+(tile*T+uint(t))*32u];
+                DECODE(vv,words)
                 acc[t]=coopMatMulAdd(p,vv,acc[t]);
             }
         }
@@ -199,20 +229,28 @@ pub fn attention(mut gpu: Gpu, q: [f32], k: [f32], v: [f32], heads: u64, kv_head
     let scale = std.f32.to_bits(1.0 / std.f32.sqrt(dim.to_f32()))
     let program = attention_program(dim)
     let key = "flash-$dim"
+    let pitch = blocks(dim, 16) * 32
+    let ksize = blocks(n, 16) * kv_heads * pitch
+    let max_rows = std.num.max<u64>(64, std.num.min<u64>(100663296 / d, 80000000000 / (d * n)) / 64 * 64)
+    // Keep K and V in the first two immutable regions. The variable-length
+    // query occupies the tail, so even a short text run cannot invalidate K/V.
+    let capacity = 2 * ksize + blocks(std.num.min(m, max_rows), 16) * heads * pitch
     let at: u64 = 0
     while at < m {
         let first = if limits.is_empty() { n } else { limits[at].to_u64() }
         if first == 0 || first > n { fail .Invalid("Attention bound outside sequence") }
         let causal = !limits.is_empty() && at + 1 < m && limits[at + 1].to_u64() == first + 1
         let delta: u64 = if causal { 1 } else { 0 }
-        let max_rows = std.num.max<u64>(64, std.num.min<u64>(100663296 / d, 40000000000 / (d * n)) / 64 * 64)
         let bound = std.num.min(m, at + max_rows)
         let stop = if limits.is_empty() { bound } else { at + 1 }
         while stop < bound && limits[stop].to_u64() == first + (stop - at) * delta { stop += 1 }
         let end = first + (stop - at - 1) * delta
         if end > n { fail .Invalid("Causal mask exceeds sequence") }
-        let params: [u32; 7] = [(stop - at).to_u32(), end.to_u32(), heads.to_u32(), kv_heads.to_u32(), first.to_u32(), delta.to_u32(), scale]
-        gpu.flash(key, program, q[at * d..stop * d], k[..end * kd], v[..end * kd], mut result.slice_mut(at * d, stop * d), params, blocks(stop - at, 64), heads, 1)?
+        let qsize = blocks(stop - at, 16) * heads * pitch
+        let total = if at == 0 { qsize + 2 * ksize } else { qsize }
+        let params: [u32; 10] = [(stop - at).to_u32(), n.to_u32(), heads.to_u32(), kv_heads.to_u32(), first.to_u32(), delta.to_u32(), scale, dim.to_u32(), qsize.to_u32(), ksize.to_u32()]
+        vk_run(mut gpu, key, program, q[at * d..stop * d], [], k, v, mut result.slice_mut(at * d, stop * d),
+            params, VkGrid { x: blocks(stop - at, 64), y: heads }, "pack-attention", pack_attention_program(), capacity * 16, blocks(total, 128), at != 0)?
         at = stop
     }
     result

@@ -203,7 +203,7 @@ priv fn vk_submit(mut g: Gpu, pipeline: u64, grid: VkGrid, params: [u32], prepar
     g.lost = false
 }
 
-priv fn vk_run(mut g: Gpu, key: str, shader: str, a: [f32], b: [u8], k: [f32], c: [f32], mut out: [f32], params: [u32], grid: VkGrid, prepare_key: str, prepare_shader: str, scratch_bytes: u64, prepare_grid: u64) needs { Vk, std.Unsafe } fails { Fault } {
+priv fn vk_run(mut g: Gpu, key: str, shader: str, a: [f32], b: [u8], k: [f32], c: [f32], mut out: [f32], params: [u32], grid: VkGrid, prepare_key: str, prepare_shader: str, scratch_bytes: u64, prepare_grid: u64, reuse_kv: bool = false) needs { Vk, std.Unsafe } fails { Fault } {
     if g.lost { fail .Device("Vulkan queue failed; reopen the device before dispatching") }
     if params.len() > 32 { fail .Device("Vulkan push constants exceed 128 bytes") }
     if out.is_empty() { fail .Device("Empty Vulkan output buffer") }
@@ -229,8 +229,12 @@ priv fn vk_run(mut g: Gpu, key: str, shader: str, a: [f32], b: [u8], k: [f32], c
     vk_slot(mut g.output, d, coherent, cached, limit, out.len() * 4)?
     if scratch_bytes != 0 { vk_slot(mut g.packed, d, coherent, cached, limit, scratch_bytes)? }
     vk_upload(g.a, a)
-    if b.is_empty() { vk_upload(g.b, k) } else { let _ = Vk.upload(g.b.address, b) }
-    vk_upload(g.c, c)
+    // A synchronous attention call can submit many query strips. No other
+    // command intervenes, and all strips reserve the same packed capacity.
+    if !reuse_kv {
+        if b.is_empty() { vk_upload(g.b, k) } else { let _ = Vk.upload(g.b.address, b) }
+        vk_upload(g.c, c)
+    }
     vk_submit(mut g, pipeline, grid, params, prepare, pre_grid)?
     let _ = Vk.download(mut out, g.output.address, g.output.range)
 }
