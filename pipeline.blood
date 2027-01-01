@@ -1,12 +1,13 @@
 namespace studio
 
-priv fn prompt_context(mut gpu: Gpu, job: Job, images: [Pixels], negative: bool) -> Context
+priv fn output_count(job: Job) -> u64 { (1 + job.more_prompts.len()) * job.count }
+
+priv fn prompt_context(mut gpu: Gpu, job: Job, images: [Pixels], negative: bool, prompt: str) -> Context
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
     let source = if negative { job.negative_embeddings } else { job.embeddings }
     if !source.is_empty() { return read_context(source, images)? }
     let w = Weights.open("${job.model}/text_encoder")?
     defer Weights.close(move w)
-    let prompt = if negative { job.negative } else { job.prompt }
     encode_prompt(mut gpu, w, "${job.model}/processor/tokenizer.json", prompt, images)?
 }
 
@@ -40,7 +41,7 @@ priv fn denoise(mut gpu: Gpu, w: Weights, job: Job, refs: [Latent], ctx: Context
     needs { Vk, Disk, std.Unsafe, std.sys.Fs } fails { Fault } {
     for i in 0..grid.len() - 1 {
         let begin = std.perf.now_ns()
-        let label = "Image ${batch + 1}/${job.count} · step ${i + 1}/${grid.len() - 1}"
+        let label = "Image ${batch + 1}/${output_count(job)} · step ${i + 1}/${grid.len() - 1}"
         store("$dir/stage", label)?
         progress(label)?
         let t = grid[i]
@@ -64,6 +65,7 @@ priv fn render(mut gpu: Gpu, job: Job, dir: str) -> str
     let w = Weights.open(model_path)?
     defer Weights.close(move w)
     if !w.has("transformer_blocks.31.attn.to_q.weight") { fail .Model("Not a Qwen-Image-2.1 transformer: $model_path") }
+    for adapter in job.adapters { attach(mut w, adapter)? }
     let parent = std.path.parent(job.output) ?? ""
     if !parent.is_empty() { mkdir(parent)? }
     progress("Loading references")?
@@ -84,8 +86,8 @@ priv fn render(mut gpu: Gpu, job: Job, dir: str) -> str
     let grid = schedule(job, width * height / 256)?
     let use_cfg = job.cfg > 1.0 && (!job.negative.is_empty() || !job.negative_embeddings.is_empty())
     progress("Encoding prompt")?
-    let ctx = prompt_context(mut gpu, job, images, false)?
-    let uncond: Option<Context> = if use_cfg { .Some(prompt_context(mut gpu, job, images, true)?) } else { .None }
+    let ctx = prompt_context(mut gpu, job, images, false, job.prompt)?
+    let uncond: Option<Context> = if use_cfg { .Some(prompt_context(mut gpu, job, images, true, job.negative)?) } else { .None }
     record_time(dir, "conditioning", start)?
     if job.save_embeddings {
         save_context("${job.output}.prompt.safetensors", ctx)?
@@ -100,14 +102,21 @@ priv fn render(mut gpu: Gpu, job: Job, dir: str) -> str
     let negative_cache = PrefixCache {}
     defer PrefixCache.close(move negative_cache)
     let path = ""
-    for batch in 0..job.count {
+    for batch in 0..output_count(job) {
         path = output_path(job, batch)
+        if batch > 0 && batch % job.count == 0 {
+            dit_reset_cache(mut positive_cache)
+            store("$dir/stage", "")?
+            progress("Encoding prompt ${batch / job.count + 1}")?
+            ctx = prompt_context(mut gpu, job, images, false, job.more_prompts[batch / job.count - 1])?
+            if job.save_embeddings { save_context("$path.prompt.safetensors", ctx)? }
+        }
         let z = if job.latents.is_empty() {
             Noise.draw(mut rng, width / 16, height / 16)
         } else { read_latent(job.latents, width / 16, height / 16)? }
         denoise(mut gpu, w, job, refs, ctx, uncond, mut positive_cache, mut negative_cache, mut z, grid, dir, batch)?
         let started = std.perf.now_ns()
-        let label = "Decoding image ${batch + 1}/${job.count}"
+        let label = "Decoding image ${batch + 1}/${output_count(job)}"
         store("$dir/stage", label)?
         progress(label)?
         if job.save_latents { save_latent("$path.latents.safetensors", z)? }

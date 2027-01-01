@@ -150,6 +150,8 @@ priv fn desk_sampling(mut v: ui.View<DeskMsg>, f: DeskForm) {
             desk_copy(mut v, "cfg-help", "Add a negative prompt or negative embeddings to activate guidance.", DESK_CORAL)
         }
         desk_toggle(mut v, "cache", "Reuse prefix KV cache", f.cache, .Cache)
+        desk_toggle(mut v, "split", "Batch multiple prompts", f.prompt_batch, .PromptBatch)
+        if f.prompt_batch { desk_copy(mut v, "split-help", "Separate prompts with --- on its own line. Images is the count per prompt.", DESK_SOFT) }
     }
     desk_rule(mut v, "rule")
     v.col("save", ui.Box { gap: 9.0 }) { mut v =>
@@ -197,6 +199,27 @@ priv fn desk_models(mut v: ui.View<DeskMsg>, s: DeskState) {
         desk_copy(mut v, "notice", "Presets select a path under weights/. Nothing is downloaded. Leave blank for the model folder's transformer/.", DESK_SOFT)
     }
     desk_rule(mut v, "rule2")
+    v.col("adapters", ui.Box { gap: 9.0 }) { mut v =>
+        v.row("heading", ui.Box { align: .Center }) { mut v =>
+            desk_title(mut v, "LoRA adapters")
+            v.space()
+            desk_action(mut v, "adapter", "+  Add", 70.0, .Pick(.Adapter))
+        }
+        for i in 0..f.adapters.len() {
+            let item: view DeskAdapter = f.adapters[i]
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let name = std.path.file_name(item.path) ?? item.path.clone()
+                desk_sub(mut v, desk_ellipsis(name, 19))
+                v.space()
+                v.col("weight", ui.Box { w: desk_fixed(69.0) }) { mut v =>
+                    desk_field(mut v, "scale", "Scale", item.scale, .Strength(i))
+                }
+                desk_action(mut v, "remove", "Remove", 68.0, .RemoveAdapter(i))
+            }
+        }
+        desk_copy(mut v, "help", "Layer local transformer adapters. Strength 1 uses the trained scale; 0 disables a layer.", DESK_SOFT)
+    }
+    desk_rule(mut v, "rule3")
     v.col("assets", ui.Box { gap: 9.0 }) { mut v =>
         desk_title(mut v, "Shared components")
         desk_path_input(mut v, "model", "Model folder", f.model, .Model, .Model)
@@ -232,7 +255,7 @@ priv fn desk_history(mut v: ui.View<DeskMsg>, s: DeskState) {
             }
             let excerpt = desk_ellipsis(entry.job.prompt, 112)
             desk_copy(mut v, "prompt", if excerpt.is_empty() { "Prompt embeddings" } else { excerpt.replace("\n", " ") }, DESK_TEXT)
-            desk_sub(mut v, "${entry.job.count} image(s)  ·  Seed ${entry.job.seed}")
+            desk_sub(mut v, "${output_count(entry.job)} image(s)  ·  Seed ${entry.job.seed}")
         }
     }
 }

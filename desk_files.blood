@@ -89,7 +89,7 @@ priv fn desk_pick(mut s: DeskState, purpose: DeskPick) needs { std.sys.Fs } fail
     s.modal = .Files
     s.browser.purpose = purpose
     let path = match purpose {
-        .Model | .Checkpoint => if std.sys.Fs.exists("weights") ?? false { "weights" } else { "." }
+        .Model | .Checkpoint | .Adapter => if std.sys.Fs.exists("weights") ?? false { "weights" } else { "." }
         .Folder => if std.sys.Fs.exists("outputs") ?? false { "outputs" } else { "." }
         _ => s.browser.dir.clone()
     }
@@ -101,6 +101,10 @@ priv fn desk_choose(mut s: DeskState, path: str) needs { std.sys.Fs, ui.WindowHo
         .Reference => desk_add(mut s, path)?
         .Mask => desk_mask(mut s, path)?
         .Model => s.form.model = path.clone()
+        .Adapter => {
+            if !path.ends_with(".safetensors") { fail .Invalid("Choose a LoRA .safetensors file.") }
+            s.form.adapters.push(DeskAdapter { path: path.clone() })
+        }
         .Checkpoint => s.form.transformer = if path.ends_with(".safetensors") { std.path.parent(path) ?? "." } else { path.clone() }
         .Embeddings => s.form.embeddings = path.clone()
         .NegativeEmbeddings => s.form.negative_embeddings = path.clone()
@@ -141,6 +145,7 @@ priv fn desk_browser_title(purpose: DeskPick) -> str {
         .Reference => "Add a reference"
         .Mask => "Import a mask"
         .Model => "Choose model folder"
+        .Adapter => "Load transformer LoRA"
         .Checkpoint => "Choose a GGUF file or transformer folder"
         .Embeddings => "Load prompt embeddings"
         .NegativeEmbeddings => "Load negative embeddings"

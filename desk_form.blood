@@ -3,14 +3,21 @@ namespace studio
 @derive(Copy, Eq)
 priv enum DeskField {
     Negative, Checkpoint, Model, Source, Output, Steps, Seed, Count, Width, Height, Resolution,
-    Guidance, Sigmas, Embeddings, NegativeEmbeddings, Latents, Folder, Search, Lettering, Style
+    Guidance, Sigmas, Embeddings, NegativeEmbeddings, Latents, Folder, Search, Lettering, Style, Strength(u64)
 }
 
 @derive(Copy, Eq)
 priv enum DeskAid { Identity, Product, Extract, Remove, Style, Type, Compose, Layer, Welcome }
 
+priv struct DeskAdapter {
+    path: str
+    scale: str = "1.0"
+}
+
 priv struct DeskForm {
     negative: str = ""
+    adapters: Vec<DeskAdapter> = []
+    prompt_batch: bool = false
     turbo: bool = true
     model: str = "weights/Qwen-Image-2.1-Turbo"
     transformer: str = "weights/Qwen-Image-2.1-Turbo-GGUF/qwen-image-2.1-turbo-Q4_K_M.gguf"
@@ -40,8 +47,11 @@ priv fn desk_restore(j: Job) -> DeskForm {
         if !sigmas.is_empty() { sigmas.push(", ") }
         sigmas.push("$value")
     }
+    let adapters: Vec<DeskAdapter> = []
+    for adapter in j.adapters { adapters.push(DeskAdapter { path: adapter.path.clone(), scale: "${adapter.scale}" }) }
     DeskForm {
         negative: j.negative.clone(), turbo: j.turbo, model: j.model.clone(), transformer: j.transformer.clone()
+        adapters, prompt_batch: !j.more_prompts.is_empty()
         width: "${j.width}", height: "${j.height}", resolution: "${j.resolution}"
         steps: "${j.steps}", seed: "${j.seed}", count: "${j.count}", cfg: "${j.cfg}", sigmas: move sigmas
         cache: j.cache, embeddings: j.embeddings.clone(), negative_embeddings: j.negative_embeddings.clone()
@@ -145,17 +155,37 @@ priv fn desk_schedule(text: str) -> Vec<f64> fails { Fault } {
     move values
 }
 
+priv fn desk_caption(text: str, rgba: bool) -> str {
+    let caption = text.trim()
+    if !rgba { return caption }
+    if !(caption.ends_with(".") || caption.ends_with("!") || caption.ends_with("?") || caption.ends_with("。")) { caption.push(".") }
+    "This is an RGBA image with transparency. $caption The image has alpha channel and the background is transparent."
+}
+
 priv fn desk_job(f: DeskForm, prompt: str, stamp: i64) -> Job fails { Fault } {
     let cfg = std.num.parse_f64(f.cfg.trim()) ?? fail .Invalid("Enter a number for guidance.")
     if !std.f64.is_finite(cfg) || cfg < 0.0 { fail .Invalid("Guidance must be a finite, non-negative number.") }
     let caption = prompt.trim()
     if caption.is_empty() && f.embeddings.trim().is_empty() { fail .Invalid("Describe an image or load prompt embeddings.") }
-    if f.rgba && !(caption.ends_with(".") || caption.ends_with("!") || caption.ends_with("?") || caption.ends_with("。")) { caption.push(".") }
+    let more_prompts: Vec<str> = []
+    if f.prompt_batch {
+        let parts = prompt.split("\n---\n")
+        if parts.len() < 2 { fail .Invalid("Separate prompts with --- on a line of its own.") }
+        for i in 0..parts.len() {
+            if parts[i].trim().is_empty() { fail .Invalid("Prompt ${i + 1} is empty.") }
+            if i == 0 { caption = parts[i].trim() } else { more_prompts.push(desk_caption(parts[i], f.rgba)) }
+        }
+    }
+    let adapters: Vec<AdapterSpec> = []
+    for adapter in f.adapters {
+        let scale = std.num.parse_f64(adapter.scale.trim()) ?? fail .Invalid("Enter a numeric adapter strength.")
+        adapters.push(AdapterSpec { path: adapter.path.clone(), scale })
+    }
     let output = f.output.trim()
     let sigmas = desk_schedule(f.sigmas)?
     let steps = if !sigmas.is_empty() { sigmas.len() } else if f.turbo { 8 } else { desk_number(f.steps, "Steps")? }
     Job {
-        prompt: if f.rgba { "This is an RGBA image with transparency. $caption The image has alpha channel and the background is transparent." } else { move caption }
+        prompt: desk_caption(caption, f.rgba), more_prompts, adapters
         negative: f.negative.clone(), turbo: f.turbo, model: f.model.trim(), transformer: f.transformer.trim()
         width: desk_number(f.width, "Width")?, height: desk_number(f.height, "Height")?, resolution: desk_number(f.resolution, "Resolution")?
         steps, seed: desk_number(f.seed, "Seed")?, count: desk_number(f.count, "Count")?, cfg, sigmas: move sigmas, cache: f.cache

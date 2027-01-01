@@ -11,7 +11,11 @@ pub fn validate(job: Job) fails { Fault } {
     if job.width > 65536 || job.height > 65536 || job.width * job.height > 33554432 || job.resolution > 4096 {
         fail .Invalid("Image exceeds the local working set (32 megapixels, 4096 reference level)")
     }
-    if job.count == 0 || job.count > 10000 { fail .Invalid("Set batch size between 1 and 10000") }
+    if job.count == 0 || job.count > 10000 / (job.more_prompts.len() + 1) { fail .Invalid("Set total batch size between 1 and 10000") }
+    if !job.more_prompts.is_empty() && !job.embeddings.is_empty() { fail .Invalid("A single embedding file cannot represent a batch of different prompts") }
+    for adapter in job.adapters {
+        if adapter.path.is_empty() || !adapter.scale.is_finite() { fail .Invalid("Choose an adapter and a finite strength") }
+    }
     if !job.cfg.is_finite() || job.cfg < 0.0 || job.cfg > std.f32.MAX.to_f64() { fail .Invalid("Use a nonnegative finite guidance scale") }
     if !job.output.ends_with(".png") { fail .Invalid("Output must be a PNG path ending in .png") }
     if job.sigmas.is_empty() && !job.turbo && (job.steps < 2 || job.steps > 100000) {

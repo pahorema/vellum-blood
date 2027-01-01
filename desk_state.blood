@@ -7,13 +7,13 @@ priv enum DeskTab { Compose, Sampling, Models, History }
 priv enum DeskView { Welcome, Reference, Output }
 
 @derive(Copy, Eq)
-priv enum DeskPick { Reference, Mask, Model, Checkpoint, Embeddings, NegativeEmbeddings, Latents, Folder }
+priv enum DeskPick { Reference, Mask, Model, Checkpoint, Embeddings, NegativeEmbeddings, Latents, Folder, Adapter }
 
 @derive(Copy, Eq)
 priv enum DeskModal { None, Files, Detail, Exit, Overwrite }
 
 @derive(Copy, Eq)
-priv enum DeskFlag { Rgba, Cache, SaveLatents, SaveEmbeddings, Aids, Canvas, Expanded, Markup, Checker, Hidden }
+priv enum DeskFlag { Rgba, Cache, SaveLatents, SaveEmbeddings, Aids, Canvas, Expanded, Markup, Checker, Hidden, PromptBatch }
 
 priv enum DeskMsg {
     Tab(DeskTab)
@@ -24,6 +24,7 @@ priv enum DeskMsg {
     ClearPrompt
     Turbo(bool)
     Checkpoint(u64)
+    RemoveAdapter(u64)
     Preset(u64)
     Ratio(u64)
     SwapDimensions
@@ -185,12 +186,14 @@ priv fn desk_set(mut s: DeskState, field: DeskField, move value: str) {
         }
         .Lettering => s.form.lettering = move value
         .Style => s.form.style = move value
+        .Strength(i) => s.form.adapters[i].scale = move value
     }
 }
 
 priv fn desk_flip(mut s: DeskState, flag: DeskFlag) {
     match flag {
         .Rgba => s.form.rgba = !s.form.rgba
+        .PromptBatch => s.form.prompt_batch = !s.form.prompt_batch
         .Cache => s.form.cache = !s.form.cache
         .SaveLatents => s.form.save_latents = !s.form.save_latents
         .SaveEmbeddings => s.form.save_embeddings = !s.form.save_embeddings

@@ -59,6 +59,7 @@ priv fn desk_reference_pixels(ref: DeskRef, mask: bool) -> Pixels needs { std.sy
 priv fn desk_prepare_refs(mut job: Job, refs: [DeskRef]) needs { std.sys.Fs } fails { Fault } {
     if desk_slots(refs) > 10 { fail .Invalid("At most 10 images, including masks.") }
     let dir = ""
+    let original_length = job.prompt.len()
     for i in 0..refs.len() {
         let ref: view DeskRef = refs[i]
         if desk_has_layer(ref, false) {
@@ -79,11 +80,12 @@ priv fn desk_prepare_refs(mut job: Job, refs: [DeskRef]) needs { std.sys.Fs } fa
         let mask_number = job.references.len()
         desk_guide(mut job, ref, i + 1, mask_number)
     }
+    for prompt in mut job.more_prompts { prompt.push(job.prompt[original_length..]) }
 }
 
 priv fn desk_collision(job: Job, refs: [DeskRef]) -> bool needs { std.sys.Fs } fails { Fault } {
     let exists = false
-    for i in 0..job.count {
+    for i in 0..output_count(job) {
         let output = output_path(job, i)
         if !(std.sys.Fs.exists(output) ?? false) { continue }
         exists = true

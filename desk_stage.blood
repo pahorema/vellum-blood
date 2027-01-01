@@ -159,7 +159,7 @@ priv fn desk_stage_bottom(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
             if room > 420.0 { desk_action(mut v, "copy", "Copy path", 79.0, .CopyPath) }
         }
     } else {
-        let n = s.history[s.record].job.count
+        let n = output_count(s.history[s.record].job)
         v.col("result", ui.Box { gap: 6.0 }) { mut v =>
             v.row("meta", ui.Box { h: desk_fixed(30.0), gap: 5.0, align: .Center }) { mut v =>
                 desk_sub(mut v, "${s.output.width} × ${s.output.height}   ·   ${s.index + 1} of $n")

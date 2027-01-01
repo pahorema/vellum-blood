@@ -81,7 +81,7 @@ priv fn desk_footer(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
             }
             desk_button(mut v, "stop", if s.stopping { "Cancelling…" } else { "Cancel generation" }, .Fill, 36.0, .Danger, .Stop)
         } else {
-            let title = if s.form.count == "1" { "Generate image" } else { "Generate batch" }
+            let title = if s.form.count == "1" && !s.form.prompt_batch { "Generate image" } else { "Generate batch" }
             desk_button(mut v, "generate", title, .Fill, 46.0, .Accent, .Generate)
         }
     }

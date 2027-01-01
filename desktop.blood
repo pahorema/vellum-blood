@@ -33,6 +33,7 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
             desk_variant(mut s.form, turbo)
             desk_scan(mut s)
         }
+        .RemoveAdapter(ix) => { let _ = s.form.adapters.remove(ix) ?? return }
         .Checkpoint(ix) => {
             s.form.transformer = desk_checkpoint(s.form.turbo, ix)
             if !s.installed[ix] { desk_note(mut s, "Not installed · choose a local path", true) }

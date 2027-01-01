@@ -1,0 +1,36 @@
+namespace studio
+
+test "rank one adapter honors training alpha, strength and head slicing" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.MemFs } {
+            let base_header = r#"{"p.weight":{"dtype":"F32","shape":[8,16],"data_offsets":[0,512]}}"#
+            let lora_header = r#"{"__metadata__":{"lora_adapter_metadata":"{\"transformer.lora_alpha\":2}"},"transformer.p.lora_A.weight":{"dtype":"F32","shape":[1,16],"data_offsets":[0,64]},"transformer.p.lora_B.weight":{"dtype":"F32","shape":[8,1],"data_offsets":[64,96]}}"#
+            let values = Vec.filled<f32>(24, 1.0)
+            for i in 0..8 { values[16 + i] = i.to_f32() }
+            store("/base.safetensors", tensor_file(base_header, Vec.filled<f32>(128, 0.125), []))?
+            store("/offset.safetensors", tensor_file(lora_header, values, []))?
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let w = Weights.open("/base.safetensors")?
+            defer Weights.close(move w)
+            attach(mut w, AdapterSpec { path: "/offset.safetensors", scale: 0.25 })?
+            let x = Vec.filled<f32>(16, 0.5)
+            let a = linear_map(mut gpu, w, "p.weight", x, 16)?
+            assert a == [1.0, 5.0, 9.0, 13.0, 17.0, 21.0, 25.0, 29.0]
+            let b = linear_rows(mut gpu, w, "p.weight", x, 16, 4, 4)?
+            assert b == [17.0, 21.0, 25.0, 29.0]
+            attach(mut w, AdapterSpec { path: "/offset.safetensors", scale: -0.25 })?
+            assert linear_rows(mut gpu, w, "p.weight", x, 16, 4, 4)? == [1.0, 1.0, 1.0, 1.0]
+        }
+    }
+}
+
+test "multiple prompts keep per-prompt RGBA and image count" {
+    let form = DeskForm { prompt_batch: true, count: "3", rgba: true }
+    let j = desk_job(form, "Logo\n---\nPhoto\n---\nSketch", 123)?
+    assert output_count(j) == 9
+    assert j.prompt.contains("Logo.") && j.more_prompts[1].contains("Sketch.")
+    assert j.more_prompts[0].starts_with("This is an RGBA")
+    assert output_path(j, 8) == "outputs/vellum-123-9.png"
+    assert (try desk_job(form, "Logo\n---\n ", 123)).is_err()
+}
