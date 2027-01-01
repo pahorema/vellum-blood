@@ -116,6 +116,10 @@ priv fn dit_cache_append(mut cache: PrefixCache, file: Option<std.os.Fd>, k: [f3
     dit_pack_bf16(k, mut keys)
     let values = packed.slice_mut(n, n * 2)
     dit_pack_bf16(v, mut values)
+    dit_store_layer(mut cache, file, move packed)
+}
+
+priv fn dit_store_layer(mut cache: PrefixCache, file: Option<std.os.Fd>, move packed: Vec<u8>) needs { std.sys.Fs } {
     if file is .Some(fd) {
         std.sys.Fs.write_all(fd, packed) catch { std.sys.IoError { .. } => cache.state = .Recompute }
     } else {
@@ -141,14 +145,20 @@ priv fn dit_finish_cache(mut cache: PrefixCache, file: Option<std.os.Fd>) needs 
     cache.state = .Ready
 }
 
+priv fn dit_cache_layer<T>(cache: PrefixCache, index: u64, bytes: u64, consume: [u8] -> T) -> T {
+    if cache.spill is .Some(map) {
+        let at = index * bytes
+        return consume(map.view_of()[at..at + bytes])
+    }
+    consume(cache.ram[index].view_of())
+}
+
 priv fn dit_cache_load(cache: PrefixCache, index: u64, count: u64, values: bool, tail: [f32]) -> Vec<f32> {
     let size = count * 2
     let offset = if values { size } else { 0 }
-    if cache.spill is .Some(map) {
-        let at = index * size * 2 + offset
-        return dit_prepend_bf16(map.view_of()[at..at + size], tail)
+    dit_cache_layer(cache, index, size * 2) { bytes =>
+        dit_prepend_bf16(bytes[offset..offset + size], tail)
     }
-    dit_prepend_bf16(cache.ram[index].view_of()[offset..offset + size], tail)
 }
 
 priv fn dit_prepend_bf16(prefix: [u8], tail: [f32]) -> Vec<f32> {
