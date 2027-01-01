@@ -1,0 +1,151 @@
+namespace studio
+
+// Transformers Qwen3VLModel.get_rope_index + Qwen3VLTextRotaryEmbedding,
+// with two image grids of shape [1,4,6] and [1,4,2] before the merge.
+test "vl multimodal positions compress spatial grids but not causal limits" {
+    let grids: Vec<VlGrid> = [VlGrid { width: 3, height: 2 }, VlGrid { width: 1, height: 2 }]
+    let ids: Vec<u64> = [77, 151652, 151655, 151655, 151655, 151655, 151655, 151655, 151653, 151652, 151655, 151655, 151653, 9]
+    let layout = vl_layout(ids, grids)?
+    assert layout.starts[0] == 2 && layout.starts[1] == 10
+    assert layout.limits[7] == 8 && layout.limits[13] == 14
+    let angles = layout.rope.view_of()
+    let at: u64 = 7 * 128
+    assert std.f32.abs(angles[at] + 0.41614684) < 0.000001
+    assert std.f32.abs(angles[at + 1] + 0.70802230) < 0.000001
+    assert std.f32.abs(angles[at + 2] + 0.78290319) < 0.000001
+    assert std.f32.abs(angles[at + 64 + 59] * 1000000.0 - 2.669605) < 0.00001
+    assert std.f32.abs(angles[at + 64 + 61] * 1000000.0 - 0.824279) < 0.00001
+    assert std.f32.abs(angles[8 * 128] - 0.28366217) < 0.000001
+    assert std.f32.abs(angles[11 * 128 + 65] - 0.00345485) < 0.000002
+    assert std.f32.abs(angles[13 * 128] + 0.83907151) < 0.000001
+}
+
+test "vl plain text positions use all frequencies and rotate each head separately" {
+    let layout = vl_layout([5, 6], [])?
+    let q = Vec.filled<f32>(512, 0.0)
+    q[0] = 3.0
+    q[256] = 1.0
+    q[448] = 2.0
+    vl_rotate(mut q, layout.rope, 2, 128)
+    assert q[0] == 3.0 && q[64] == 0.0
+    assert std.f32.abs(q[256] - 0.5403023) < 0.000001
+    assert std.f32.abs(q[320] - 0.8414710) < 0.000001
+    assert std.f32.abs(q[384] + 1.6829420) < 0.000001
+    assert std.f32.abs(q[448] - 1.0806046) < 0.000001
+}
+
+test "vl anomalous image pad runs cannot consume prompt text" {
+    let grids: Vec<VlGrid> = [VlGrid { width: 2, height: 1 }]
+    let interrupted = try vl_layout([151655, 43, 151655], grids)
+    let missing = try vl_layout([43], grids)
+    let extra = try vl_layout([151655, 151655, 22, 151655], grids)
+    assert interrupted.is_err() && missing.is_err() && extra.is_err()
+}
+
+test "vl references reject dimensions that would desynchronize VAE and vision slots" {
+    let short = try vl_grid(Pixels { width: 128, height: 256, rgba: Vec.filled(128 * 256 * 4, 0) })
+    assert short.is_err()
+    let square = vl_grid(Pixels { width: 256, height: 256, rgba: Vec.filled(256 * 256 * 4, 0) })?
+    assert square.width == 8 && square.height == 8
+}
+
+test "vl patches composite over white then duplicate frames inside each channel" {
+    let img = Pixels { width: 64, height: 32, rgba: Vec.filled(64 * 32 * 4, 0) }
+    img.rgba[0] = 120
+    img.rgba[1] = 255
+    img.rgba[3] = 128
+    img.rgba[(16 * 64 + 1) * 4 + 3] = 255
+    img.rgba[32 * 4 + 3] = 255
+    let x = vl_patches(img, VlGrid { width: 2, height: 1 })
+    assert x.len() == 8 * 1536
+    assert std.f32.abs(x[0] - 0.46666667) < 0.000001
+    assert x[256] == x[0] && x[512] == 1.0 && x[768] == 1.0
+    assert std.f32.abs(x[1024] + 0.00392157) < 0.000001
+    assert x[1] == 1.0 && x[2 * 1536 + 1] == -1.0 && x[4 * 1536] == -1.0
+}
+
+test "vl learned grid and axial RoPE share the spatial merge permutation" {
+    let grid = VlGrid { width: 3, height: 2 }
+    let table = Vec.with_capacity<f32>(2304)
+    for i in 0..2304 {
+        table.push(i.to_f32())
+    }
+    let hidden = Vec.filled<f32>(24, 1.0)
+    vl_add_positions(mut hidden, grid, table, 1)
+    assert hidden[0] == 1.0 && hidden[23] == 2304.0
+    assert std.f32.abs(hidden[6] - 771.8) < 0.0002
+    assert std.f32.abs(hidden[18] - 2275.8) < 0.0005
+    let rope = vl_visual_rope(grid)
+    let at: u64 = 6 * 72
+    assert std.f32.abs(rope[at] - 0.5403023) < 0.000001
+    assert std.f32.abs(rope[at + 18] + 0.41614684) < 0.000001
+    assert std.f32.abs(rope[at + 36 + 8] - 0.01668023) < 0.000001
+    assert std.f32.abs(rope[at + 36 + 35] - 0.00033362) < 0.0000001
+}
+
+test "vl vision norm handles constant patches and distinguishes both GELUs" {
+    let x: Vec<f32> = [1.0, 0.0, 3.0, -4.0, -1.0, 0.1, 0.2, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    let weight: Vec<f32> = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    let bias = Vec.filled<f32>(8, -0.1)
+    let norm = Vec.filled<f32>(16, 0.0)
+    vl_layer_norm(mut norm, x, weight, bias)
+    assert std.f32.abs(norm[3] + 5.5592804) < 0.000002
+    assert std.f32.abs(norm[7] - 12.427771) < 0.000003
+    assert norm[12] == -0.1
+    let y = x.clone()
+    vl_gelu(mut x, false)
+    vl_gelu(mut y, true)
+    assert std.f32.abs(x[2] - 2.99636269) < 0.000001
+    assert std.f32.abs(y[2] - 2.99595022) < 0.000001
+    assert std.f32.abs(x[4] + 0.15880799) < 0.000001
+    assert std.f32.abs(y[4] + 0.15865526) < 0.000001
+}
+
+test "vl GPU bias GELU repeats across rows with a partial last workgroup" {
+    provide { std.Unsafe } {
+        provide { Vk } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let x = Vec.with_capacity<f32>(3 * 144)
+            let bias = Vec.with_capacity<f32>(144)
+            for i in 0..144 { bias.push((i % 5).to_f32() * 0.5 - 1.0) }
+            for i in 0..3 * 144 { x.push((i % 31).to_f32() / 4.0 - 4.0) }
+            let y = vl_gpu_gelu(mut gpu, x, bias)?
+            for i in 0..x.len() { x[i] += bias[i % 144] }
+            vl_gelu(mut x, false)
+            for i in 0..x.len() { assert std.f32.abs(x[i] - y[i]) < 0.000002 }
+        }
+    }
+}
+
+test "vl fused vision projections separate keys and values by patch" {
+    let packed: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, -1.0, -2.0, -3.0, -4.0, -5.0, -6.0]
+    let k = Vec.with_capacity<f32>(4)
+    let v = Vec.with_capacity<f32>(4)
+    vl_split_qkv(mut packed, mut k, mut v, 2)
+    assert packed[0] == 1.0 && packed[3] == -2.0
+    assert k[0] == 3.0 && k[3] == -4.0
+    assert v[0] == 5.0 && v[3] == -6.0
+}
+
+test "vl DeepStack residuals stay inside their own spans and gathering preserves decoder scale" {
+    let ids: Vec<u64> = [101, 102, 151652, 151655, 151655, 151653, 151652, 151655, 151653, 88]
+    let tokens = Tokens { ids, drop_count: 2 }
+    let hidden = Vec.filled<f32>(10 * VL_WIDTH, -1.0)
+    hidden[9 * VL_WIDTH] = 270.0
+    let stacks: Vec<VlStack> = [
+        VlStack { start: 3, levels: [Vec.filled(2 * VL_WIDTH, 3.0), Vec.filled(2 * VL_WIDTH, 20.0)] },
+        VlStack { start: 7, levels: [Vec.filled(VL_WIDTH, -5.0), Vec.filled(VL_WIDTH, 9.0)] },
+    ]
+    vl_inject(mut hidden, mut stacks, 0)
+    assert hidden[3 * VL_WIDTH] == 2.0 && hidden[7 * VL_WIDTH] == -6.0
+    vl_inject(mut hidden, mut stacks, 1)
+    let result = vl_gather(move hidden, tokens)
+    assert result.image_mask.len() == 8 && result.hidden.len() == 8 * VL_WIDTH
+    assert !result.image_mask[0] && result.image_mask[1] && result.image_mask[2]
+    assert !result.image_mask[3] && !result.image_mask[4] && result.image_mask[5]
+    assert !result.image_mask[6] && !result.image_mask[7]
+    assert result.hidden[VL_WIDTH - 1] == -1.0 && result.hidden[VL_WIDTH] == 22.0
+    assert result.hidden[3 * VL_WIDTH - 1] == 22.0 && result.hidden[3 * VL_WIDTH] == -1.0
+    assert result.hidden[5 * VL_WIDTH] == 3.0 && result.hidden[7 * VL_WIDTH] == 270.0
+}

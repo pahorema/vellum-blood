@@ -1,0 +1,59 @@
+namespace studio
+
+// PIL's integer paste over white, then mean=std=0.5. The VAE must retain
+// the original alpha, so only produce the projected RGB input here.
+priv fn vl_patches(img: Pixels, grid: VlGrid) -> Vec<f32> {
+    let n = 4 * grid.width * grid.height
+    let patches = Vec.with_capacity<f32>(n * 1536)
+    let rgba = img.rgba.view_of()
+    for p in 0..n {
+        let (x, y) = vl_patch_xy(grid, p)
+        let origin = 16 * (y * img.width + x)
+        for channel in 0..3 {
+            let start = patches.len()
+            for i in 0..16 {
+                let row = (origin + i * img.width) * 4
+                for j in 0..16 {
+                    let at = row + j * 4
+                    let a = rgba[at + 3].to_u32()
+                    let color = rgba[at + channel].to_u32()
+                    let white = (color * a + 255 * (255 - a) + 127) / 255
+                    patches.push((white.to_f32() - 127.5) / 127.5)
+                }
+            }
+            // Single frames repeat once along the temporal Conv3d axis, C,T,Y,X.
+            patches.items.copy_within(start + 256, start, 256)
+        }
+    }
+    patches
+}
+
+// The learned table is 48x48; align all four corners, unlike half-pixel resizing.
+priv fn vl_add_positions(mut hidden: [f32], grid: VlGrid, table: [f32], channels: u64) {
+    let w = 2 * grid.width
+    let h = 2 * grid.height
+    for p in 0..w * h {
+        let (x, y) = vl_patch_xy(grid, p)
+        let fx = (x * 47).to_f32() / (w - 1).to_f32()
+        let fy = (y * 47).to_f32() / (h - 1).to_f32()
+        let x0 = fx.to_u64()
+        let y0 = fy.to_u64()
+        let x1 = std.num.min(x0 + 1, 47)
+        let y1 = std.num.min(y0 + 1, 47)
+        let dx = fx - x0.to_f32()
+        let dy = fy - y0.to_f32()
+        let nw = (y0 * 48 + x0) * channels
+        let ne = (y0 * 48 + x1) * channels
+        let sw = (y1 * 48 + x0) * channels
+        let se = (y1 * 48 + x1) * channels
+        let top_left = (1.0 - dx) * (1.0 - dy)
+        let top_right = dx * (1.0 - dy)
+        let bottom_left = (1.0 - dx) * dy
+        let bottom_right = dx * dy
+        for c in 0..channels {
+            let top = top_left * table[nw + c] + top_right * table[ne + c]
+            let bottom = bottom_left * table[sw + c] + bottom_right * table[se + c]
+            hidden[p * channels + c] += top + bottom
+        }
+    }
+}

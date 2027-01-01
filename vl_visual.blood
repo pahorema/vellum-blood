@@ -1,0 +1,118 @@
+namespace studio
+
+priv const VL_VISION_WIDTH: u64 = 1152
+priv const VL_MERGED: u64 = 4 * VL_VISION_WIDTH
+
+priv struct VlFeatures {
+    merged: Vec<f32>
+    levels: Vec<Vec<f32>>
+}
+
+priv fn vl_affine(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64, n: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let y = vl_project(mut gpu, w, name, x, k, n)?
+    add_bias(mut y, vl_vector(w, "${name}.bias", n)?)
+    y
+}
+
+priv fn vl_visual_norm(w: Weights, name: str, x: [f32], width: u64, mut scratch: [f32]) fails { Fault } {
+    let gamma = vl_vector(w, "${name}.weight", width)?
+    let beta = vl_vector(w, "${name}.bias", width)?
+    vl_layer_norm(mut scratch, x, gamma, beta)
+}
+
+priv fn vl_visual_attention(mut gpu: Gpu, w: Weights, name: str, rope: [f32], mut norm: Vec<f32>, mut values: Vec<f32>) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let q = vl_affine(mut gpu, w, "${name}.qkv", norm, VL_VISION_WIDTH, 3 * VL_VISION_WIDTH)?
+    // Reuse the consumed LayerNorm output for K. Each image attends within
+    // itself only, equivalent to a separate interval in the packed cu_seqlens.
+    vl_split_qkv(mut q, mut norm, mut values, VL_VISION_WIDTH)
+    vl_rotate(mut q, rope, 16, 72)
+    vl_rotate(mut norm, rope, 16, 72)
+    attention(mut gpu, q, norm, values, 16, 16, 72, [])?
+}
+
+// Fusing the bias with GELU avoids another pass over the widest vision tensor.
+priv fn vl_gpu_gelu(mut gpu: Gpu, x: [f32], bias: [f32]) -> Vec<f32>
+    needs { Vk, std.Unsafe } fails { Fault } {
+    let source = """
+#version 460
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Input { float x[]; };
+layout(binding=2,std430) readonly buffer Bias { float b[]; };
+layout(binding=3,std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint width; };
+void main() {
+    uint col=gl_GlobalInvocationID.x;
+    if(col>=width) return;
+    uint i=gl_WorkGroupID.y*width+col;
+    float a=x[i]+b[col];
+    y[i]=0.5*a*(1.0+tanh(0.7978845608028654*(a+0.044715*a*a*a)));
+}
+"""
+    let y = Vec.filled<f32>(x.len(), 0.0)
+    gpu.dispatch("vl-bias-gelu", source, x, [], bias, mut y, [bias.len().to_u32()], blocks(bias.len(), 128), x.len() / bias.len(), 1)?
+    y
+}
+
+priv fn vl_visual_expand(mut gpu: Gpu, w: Weights, name: str, x: [f32]) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let mid = vl_project(mut gpu, w, name, x, VL_VISION_WIDTH, 4304)?
+    let bias = vl_vector(w, "${name}.bias", 4304)?
+    if mid.len() > 4000000 { return vl_gpu_gelu(mut gpu, mid, bias)? }
+    add_bias(mut mid, bias)
+    vl_gelu(mut mid, false)
+    mid
+}
+
+priv fn vl_visual_block(mut gpu: Gpu, w: Weights, layer: u64, rope: [f32], mut x: [f32], mut norm: Vec<f32>, mut values: Vec<f32>)
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let name = "model.visual.blocks.$layer"
+    vl_visual_norm(w, "${name}.norm1", x, VL_VISION_WIDTH, mut norm)?
+    let attended = vl_visual_attention(mut gpu, w, "${name}.attn", rope, mut norm, mut values)?
+    let projected = vl_affine(mut gpu, w, "${name}.attn.proj", attended, VL_VISION_WIDTH, VL_VISION_WIDTH)?
+    vl_add(mut x, projected)
+
+    vl_visual_norm(w, "${name}.norm2", x, VL_VISION_WIDTH, mut norm)?
+    let begin: u64 = 0
+    while begin < x.len() {
+        let end = std.num.min(x.len(), begin + 4096 * VL_VISION_WIDTH)
+        let mid = vl_visual_expand(mut gpu, w, "${name}.mlp.linear_fc1", norm[begin..end])?
+        let update = vl_affine(mut gpu, w, "${name}.mlp.linear_fc2", mid, 4304, VL_VISION_WIDTH)?
+        vl_add(mut x[begin..end], update)
+        begin = end
+    }
+}
+
+priv fn vl_merge(mut gpu: Gpu, w: Weights, name: str, x: [f32], mut norm: [f32], post_shuffle: bool) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    // Patches are already block-major. DeepStack normalizes after concatenating
+    // the four patches, whereas the final merger normalizes individual patches.
+    let width = if post_shuffle { VL_MERGED } else { VL_VISION_WIDTH }
+    vl_visual_norm(w, "${name}.norm", x, width, mut norm)?
+    let mid = vl_affine(mut gpu, w, "${name}.linear_fc1", norm, VL_MERGED, VL_MERGED)?
+    vl_gelu(mut mid, true)
+    vl_affine(mut gpu, w, "${name}.linear_fc2", mid, VL_MERGED, VL_WIDTH)?
+}
+
+priv fn vl_vision(mut gpu: Gpu, w: Weights, pixels: Pixels, grid: VlGrid, index: u64, table: [f32]) -> VlFeatures
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    // Strides equal the kernel extents on all three axes: project flattened
+    // [3,2,16,16] patches directly, without a separate im2col buffer.
+    let x = vl_affine(mut gpu, w, "model.visual.patch_embed.proj", vl_patches(pixels, grid), 1536, VL_VISION_WIDTH)?
+    vl_add_positions(mut x, grid, table, VL_VISION_WIDTH)
+    let rope = vl_visual_rope(grid)
+    let norm = Vec.filled<f32>(x.len(), 0.0)
+    let values = Vec.with_capacity<f32>(x.len())
+    let levels = Vec.with_capacity<Vec<f32>>(3)
+    for layer in 0..27 {
+        progress("Reference ${index + 1}, vision encoder ${layer + 1}/27")?
+        vl_visual_block(mut gpu, w, layer, rope, mut x, mut norm, mut values)?
+        if layer is 8 | 16 | 24 {
+            let name = "model.visual.deepstack_merger_list.${levels.len()}"
+            levels.push(vl_merge(mut gpu, w, name, x, mut norm, true)?)
+        }
+    }
+    let merged = vl_merge(mut gpu, w, "model.visual.merger", x, mut norm, false)?
+    VlFeatures { merged, levels }
+}

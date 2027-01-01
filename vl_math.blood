@@ -1,0 +1,73 @@
+namespace studio
+
+// All feature rows in both towers are multiples of four floats.
+priv fn vl_add(mut hidden: [f32], update: [f32]) {
+    let i: u64 = 0
+    while i < update.len() {
+        let a = std.simd.f32x4.load_slice(hidden, i)
+        let b = std.simd.f32x4.load_slice(update, i)
+        std.simd.f32x4.store_slice(a + b, mut hidden, i)
+        i += 4
+    }
+}
+
+priv fn vl_layer_norm(mut out: [f32], x: [f32], weight: [f32], bias: [f32]) {
+    let n = weight.len()
+    for row in 0..x.len() / n {
+        let start = row * n
+        let sum = std.simd.f32x4.splat(0.0)
+        let i: u64 = 0
+        while i < n {
+            sum = sum + std.simd.f32x4.load_slice(x, start + i)
+            i += 4
+        }
+        let mean = std.simd.f32x4.splat(std.simd.f32x4.reduce_add(sum) / n.to_f32())
+        let squares = std.simd.f32x4.splat(0.0)
+        i = 0
+        while i < n {
+            let d = std.simd.f32x4.load_slice(x, start + i) - mean
+            squares = squares + d * d
+            i += 4
+        }
+        let variance = std.simd.f32x4.reduce_add(squares) / n.to_f32()
+        let inv = std.simd.f32x4.splat(1.0 / std.f32.sqrt(variance + 0.000001))
+        i = 0
+        while i < n {
+            let d = std.simd.f32x4.load_slice(x, start + i) - mean
+            let gamma = std.simd.f32x4.load_slice(weight, i)
+            let beta = std.simd.f32x4.load_slice(bias, i)
+            std.simd.f32x4.store_slice(d * inv * gamma + beta, mut out, start + i)
+            i += 4
+        }
+    }
+}
+
+// Vision blocks use GELU(tanh); both kinds of spatial merger use exact GELU.
+priv fn vl_gelu(mut x: [f32], exact: bool) {
+    if exact {
+        for i in 0..x.len() {
+            let a = x[i]
+            x[i] = 0.5 * a * (1.0 + std.f32.erf(a * 0.7071067811865476))
+        }
+    } else {
+        for i in 0..x.len() {
+            let a = x[i]
+            let z = 0.7978845608028654 * (a + 0.044715 * a * a * a)
+            x[i] = 0.5 * a * (1.0 + std.f32.tanh(z))
+        }
+    }
+}
+
+// Compact Q in its original allocation; the projections are fused per patch.
+priv fn vl_split_qkv(mut packed: Vec<f32>, mut keys: Vec<f32>, mut values: Vec<f32>, width: u64) {
+    let n = packed.len() / (3 * width)
+    for row in 0..n {
+        let at = row * width
+        keys.items.copy_from_slice(at, packed, 3 * at + width, width)
+        values.items.copy_from_slice(at, packed, 3 * at + 2 * width, width)
+        if row > 0 {
+            packed.items.copy_within(at, 3 * at, width)
+        }
+    }
+    packed.truncate(n * width)
+}

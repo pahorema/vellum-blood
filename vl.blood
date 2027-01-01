@@ -1,0 +1,147 @@
+namespace studio
+
+// Qwen-Image 2.1 and Turbo both ship the same Qwen3-VL 8B architecture.
+priv const VL_WIDTH: u64 = 4096
+priv const VL_LAYERS: u64 = 36
+
+priv fn vl_vector(w: Weights, name: str, width: u64) -> Vec<f32> fails { Fault } {
+    let v = w.load(name)?
+    if v.len() != width { fail .Model("$name: expected $width values") }
+    v
+}
+
+priv fn vl_project(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64, n: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let y = linear_map(mut gpu, w, "${name}.weight", x, k)?
+    if y.len() != x.len() / k * n { fail .Model("$name: expected $n output channels") }
+    y
+}
+
+// Read only the vocabulary rows we use, directly into the residual stream.
+// Vision embeddings replace whole image-pad spans, so don't read those rows.
+priv fn vl_embed_words(w: Weights, ids: [u64]) -> Vec<f32> fails { Fault } {
+    let name = "model.language_model.embed_tokens.weight"
+    let shape = w.shape(name)?
+    if shape.len() != 2 || shape[0] == 0 || shape[1] != VL_WIDTH {
+        fail .Model("Invalid Qwen3-VL vocabulary tensor")
+    }
+    let raw = w.raw(name)?
+    let kind = w.kind(name)?
+    let row = raw.len() / shape[0]
+    let hidden = Vec.filled<f32>(ids.len() * VL_WIDTH, 0.0)
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if id == VL_IMAGE_PAD { continue }
+        if id >= shape[0] { fail .Model("Token $id exceeds the Qwen3-VL vocabulary") }
+        unpack(kind, raw[id * row..(id + 1) * row], mut hidden.slice_mut(i * VL_WIDTH, (i + 1) * VL_WIDTH))?
+    }
+    hidden
+}
+
+priv fn vl_text_attention(mut gpu: Gpu, w: Weights, name: str, x: [f32], layout: VlLayout, skip: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let q = vl_project(mut gpu, w, "${name}.q_proj", x[skip * VL_WIDTH..], VL_WIDTH, 4096)?
+    let k = vl_project(mut gpu, w, "${name}.k_proj", x, VL_WIDTH, 1024)?
+    let v = vl_project(mut gpu, w, "${name}.v_proj", x, VL_WIDTH, 1024)?
+    rms_norm(mut q, vl_vector(w, "${name}.q_norm.weight", 128)?, 0.000001, 0.0)
+    rms_norm(mut k, vl_vector(w, "${name}.k_norm.weight", 128)?, 0.000001, 0.0)
+    vl_rotate(mut q, layout.rope[skip * 128..], 32, 128)
+    vl_rotate(mut k, layout.rope, 8, 128)
+    attention(mut gpu, q, k, v, 32, 8, 128, layout.limits[skip..])?
+}
+
+priv fn vl_normalize_text(mut scratch: Vec<f32>, x: [f32], weight: [f32]) {
+    scratch.clear()
+    scratch.items.copy_from_slice(0, x, 0, x.len())
+    rms_norm(mut scratch, weight, 0.000001, 0.0)
+}
+
+priv fn vl_gated(mut gpu: Gpu, w: Weights, name: str, x: [f32]) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let gate = vl_project(mut gpu, w, "${name}.gate_proj", x, VL_WIDTH, 12288)?
+    let up = vl_project(mut gpu, w, "${name}.up_proj", x, VL_WIDTH, 12288)?
+    if gate.len() > 4000000 { return silu_product(mut gpu, gate, up)? }
+    silu_mul(mut gate, up)
+    gate
+}
+
+priv fn vl_text_block(mut gpu: Gpu, w: Weights, layer: u64, mut hidden: [f32], mut scratch: Vec<f32>, layout: VlLayout, skip: u64)
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let name = "model.language_model.layers.$layer"
+    let gamma = vl_vector(w, "${name}.input_layernorm.weight", VL_WIDTH)?
+    vl_normalize_text(mut scratch, hidden, gamma)
+    let at = skip * VL_WIDTH
+    let attended = vl_text_attention(mut gpu, w, "${name}.self_attn", scratch, layout, skip)?
+    let projected = vl_project(mut gpu, w, "${name}.self_attn.o_proj", attended, VL_WIDTH, VL_WIDTH)?
+    vl_add(mut hidden[at..], projected)
+
+    // Keep the two 12288-wide intermediates bounded even for many references.
+    let post = vl_vector(w, "${name}.post_attention_layernorm.weight", VL_WIDTH)?
+    let mlp = "${name}.mlp"
+    let begin = at
+    while begin < hidden.len() {
+        let end = std.num.min(hidden.len(), begin + 2048 * VL_WIDTH)
+        vl_normalize_text(mut scratch, hidden[begin..end], post)
+        let activated = vl_gated(mut gpu, w, mlp, scratch)?
+        let down = vl_project(mut gpu, w, "${mlp}.down_proj", activated, 12288, VL_WIDTH)?
+        vl_add(mut hidden[begin..end], down)
+        begin = end
+    }
+}
+
+priv struct VlStack {
+    start: u64
+    levels: Vec<Vec<f32>>
+}
+
+priv fn vl_inject(mut hidden: [f32], mut stacks: [VlStack], layer: u64) {
+    for stack in mut stacks {
+        let feature = std.mem.take(mut stack.levels[layer])
+        vl_add(mut hidden[stack.start * VL_WIDTH..], feature)
+    }
+}
+
+priv fn vl_gather(move hidden: Vec<f32>, tokens: Tokens) -> Context {
+    // Diffusers consumes the final decoder residual, BEFORE the language model's
+    // last RMSNorm. This is a single unpadded sequence; keep the assistant cue.
+    hidden.drop_front(tokens.drop_count * VL_WIDTH)
+    let image_mask = Vec.with_capacity<bool>(tokens.ids.len() - tokens.drop_count)
+    for i in tokens.drop_count..tokens.ids.len() {
+        image_mask.push(tokens.ids[i] == VL_IMAGE_PAD)
+    }
+    Context { hidden, image_mask }
+}
+
+pub fn encode_prompt(mut gpu: Gpu, w: Weights, tokenizer_path: str, prompt: str, images: [Pixels]) -> Context
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let grids = Vec.with_capacity<VlGrid>(images.len())
+    let slots = Vec.with_capacity<u64>(images.len())
+    for pixels in images {
+        let grid = vl_grid(pixels)?
+        grids.push(grid)
+        slots.push(grid.width * grid.height)
+    }
+    let tokens = tokenize(tokenizer_path, prompt, slots)?
+    let layout = vl_layout(tokens.ids, grids)?
+    let hidden = vl_embed_words(w, tokens.ids)?
+    let stacks = Vec.with_capacity<VlStack>(images.len())
+    if !images.is_empty() {
+        let table = vl_vector(w, "model.visual.pos_embed.weight", 2304 * VL_VISION_WIDTH)?
+        for i in 0..images.len() {
+            let start = layout.starts[i]
+            let features = vl_vision(mut gpu, w, images[i], grids[i], i, table)?
+            hidden.items.copy_from_slice(start * VL_WIDTH, features.merged, 0, features.merged.len())
+            stacks.push(VlStack { start, levels: move features.levels })
+        }
+    }
+    let scratch = Vec.with_capacity<f32>(hidden.len())
+    for layer in 0..VL_LAYERS {
+        progress("Text encoder ${layer + 1}/$VL_LAYERS (${tokens.ids.len()} tokens)")?
+        // In the last layer dropped system tokens are still keys/values but
+        // their queries and MLP outputs can no longer influence the context.
+        let skip = if layer + 1 == VL_LAYERS { tokens.drop_count } else { 0 }
+        vl_text_block(mut gpu, w, layer, mut hidden, mut scratch, layout, skip)?
+        if layer < 3 { vl_inject(mut hidden, mut stacks, layer) }
+    }
+    vl_gather(move hidden, tokens)
+}

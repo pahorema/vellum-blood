@@ -1,0 +1,134 @@
+namespace studio
+
+priv const VL_IMAGE_PAD: u64 = 151655
+
+// One merged visual position covers four 16x16 patches, in row-major 2x2 groups.
+@derive(Copy)
+priv struct VlGrid {
+    width: u64
+    height: u64
+}
+
+priv fn vl_grid(pixels: Pixels) -> VlGrid fails { Fault } {
+    let w = pixels.width
+    let h = pixels.height
+    if w == 0 || h == 0 || w % 32 != 0 || h % 32 != 0 {
+        fail .Invalid("Reference dimensions must be positive multiples of 32")
+    }
+    // The Qwen processor would resize outside this range. That breaks the DiT's
+    // correspondence between vision slots and groups of four VAE latents.
+    if w > 16777216 / h || w * h < 65536 || std.num.max(w, h) > 200 * std.num.min(w, h) {
+        fail .Invalid("Reference must have 65536–16777216 pixels and aspect ratio at most 200:1")
+    }
+    if pixels.rgba.len() != w * h * 4 {
+        fail .Invalid("Invalid RGBA reference data")
+    }
+    VlGrid { width: w / 32, height: h / 32 }
+}
+
+@inline
+priv fn vl_patch_xy(grid: VlGrid, patch: u64) -> (u64, u64) {
+    let cell = patch / 4
+    (cell % grid.width * 2 + patch % 2, cell / grid.width * 2 + patch / 2 % 2)
+}
+
+// Each rotary row stores just the non-duplicated cosine and sine halves.
+priv fn vl_visual_rope(grid: VlGrid) -> Vec<f32> {
+    let inv: [f32; 18] = [0.0; 18]
+    for i in 0..18 {
+        inv[i] = 1.0 / std.f32.pow(10000.0, i.to_f32() / 18.0)
+    }
+    let n = 4 * grid.width * grid.height
+    let rope = Vec.filled<f32>(n * 72, 0.0)
+    for p in 0..n {
+        let (x, y) = vl_patch_xy(grid, p)
+        for j in 0..18 {
+            let (sy, cy) = std.f32.sin_cos(y.to_f32() * inv[j])
+            let (sx, cx) = std.f32.sin_cos(x.to_f32() * inv[j])
+            let base = p * 72 + j
+            rope[base] = cy
+            rope[base + 18] = cx
+            rope[base + 36] = sy
+            rope[base + 54] = sx
+        }
+    }
+    rope
+}
+
+priv struct VlLayout {
+    starts: Vec<u64>
+    rope: Vec<f32>
+    limits: Vec<u32>
+}
+
+priv fn vl_layout(ids: [u64], grids: [VlGrid]) -> VlLayout fails { Fault } {
+    let starts = Vec.with_capacity<u64>(grids.len())
+    let rope = Vec.filled<f32>(ids.len() * 128, 0.0)
+    let limits = Vec.with_capacity<u32>(ids.len())
+    let inv: [f32; 64] = [0.0; 64]
+    for i in 0..64 {
+        inv[i] = 1.0 / std.f32.pow(5000000.0, i.to_f32() / 64.0)
+    }
+    let pos: u64 = 0
+    let start: u64 = 0
+    while start < ids.len() {
+        let grid = if ids[start] == VL_IMAGE_PAD {
+            let index = starts.len()
+            if index >= grids.len() {
+                fail .Invalid("Unexpected <|image_pad|> token in prompt")
+            }
+            starts.push(start)
+            grids[index]
+        } else {
+            VlGrid { width: 1, height: 1 }
+        }
+        let count = grid.width * grid.height
+        if count > ids.len() - start {
+            fail .Invalid("Incomplete image token grid")
+        }
+        for cell in 0..count {
+            let token = start + cell
+            if ids[token] != ids[start] {
+                fail .Invalid("Non-contiguous image token grid")
+            }
+            // Attention follows sequence indices, not compressed rotary coordinates.
+            limits.push((token + 1).to_u32())
+            let h = pos + cell / grid.width
+            let w = pos + cell % grid.width
+            for j in 0..64 {
+                // Interleaved mrope_section=[24,20,20]: 20 THW triplets then 4 T.
+                let axis = if j >= 60 || j % 3 == 0 { pos } else if j % 3 == 1 { h } else { w }
+                let (s, c) = std.f32.sin_cos(axis.to_f32() * inv[j])
+                rope[token * 128 + j] = c
+                rope[token * 128 + j + 64] = s
+            }
+        }
+        pos += std.num.max(grid.height, grid.width)
+        start += count
+    }
+    if starts.len() != grids.len() {
+        fail .Invalid("Missing reference image tokens")
+    }
+    VlLayout { starts, rope, limits }
+}
+
+// Both towers rotate the two halves of each head, not adjacent pairs.
+priv fn vl_rotate(mut x: [f32], rope: [f32], heads: u64, dim: u64) {
+    let half = dim / 2
+    for token in 0..rope.len() / dim {
+        let row = token * dim
+        for head in 0..heads {
+            let at = row * heads + head * dim
+            let j: u64 = 0
+            while j < half {
+                let c = std.simd.f32x4.load_slice(rope, row + j)
+                let s = std.simd.f32x4.load_slice(rope, row + half + j)
+                let a = std.simd.f32x4.load_slice(x, at + j)
+                let b = std.simd.f32x4.load_slice(x, at + half + j)
+                std.simd.f32x4.store_slice(a * c - b * s, mut x, at + j)
+                std.simd.f32x4.store_slice(b * c + a * s, mut x, at + half + j)
+                j += 4
+            }
+        }
+    }
+}
