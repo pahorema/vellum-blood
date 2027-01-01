@@ -1,0 +1,266 @@
+namespace studio
+
+@derive(Copy)
+priv struct VaeGrid {
+    width: u64
+    height: u64
+    channels: u64
+}
+
+priv fn vae_vector(w: Weights, name: str, channels: u64) -> Vec<f32> fails { Fault } {
+    let x = w.load(name)?
+    if x.len() != channels { fail .Model("$name: expected $channels channels, found ${x.len()}") }
+    x
+}
+
+priv fn vae_filter(w: Weights, name: str, inputs: u64, outputs: u64, size: u64) fails { Fault } {
+    let dims = w.shape(name)?
+    if dims.len() != 4 || dims[0] != outputs || dims[1] != inputs || dims[2] != size || dims[3] != size {
+        fail .Model("$name: expected a [$outputs, $inputs, $size, $size] VAE filter")
+    }
+}
+
+priv fn vae_pointwise(mut gpu: Gpu, w: Weights, layer: str, x: [f32], inputs: u64, outputs: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let name = "${layer}.weight"
+    vae_filter(w, name, inputs, outputs, 1)?
+    let y = linear_map(mut gpu, w, name, x, inputs)?
+    let bias = vae_vector(w, "${layer}.bias", outputs)?
+    add_bias(mut y, bias)
+    y
+}
+
+// The tensor core lowers the spatial taps directly into the matrix operands.
+// Stride 2 pads only right/bottom. Stride 0 reads a virtual 2x nearest image.
+priv fn vae_spatial(mut gpu: Gpu, w: Weights, layer: str, x: [f32], grid: VaeGrid, outputs: u64, stride: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let name = "${layer}.weight"
+    vae_filter(w, name, grid.channels, outputs, 3)?
+    let pad: u64 = if stride == 2 { 0 } else { 1 }
+    convolution(mut gpu, w, name, x, grid.width, grid.height, grid.channels, stride, pad)?
+}
+
+priv fn vae_activated_conv(mut gpu: Gpu, w: Weights, layer: str, suffix: str, x: [f32], grid: VaeGrid, bias: [f32], outputs: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let gamma = vae_vector(w, "${layer}.norm${suffix}.gamma", grid.channels)?
+    let active = vae_normalize(mut gpu, x, gamma, bias, true)?
+    vae_spatial(mut gpu, w, "${layer}.conv$suffix", active, grid, outputs, 1)?
+}
+
+priv fn vae_resnet(mut gpu: Gpu, w: Weights, layer: str, x: [f32], grid: VaeGrid, outputs: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let y = {
+        let first = vae_activated_conv(mut gpu, w, layer, "1", x, grid, [], outputs)?
+        let bias = vae_vector(w, "${layer}.conv1.bias", outputs)?
+        let next = VaeGrid { channels: outputs, ..grid }
+        vae_activated_conv(mut gpu, w, layer, "2", first, next, bias, outputs)?
+    }
+    let bias = vae_vector(w, "${layer}.conv2.bias", outputs)?
+    if grid.channels == outputs {
+        vae_residual(mut y, x, bias, [])
+    } else {
+        let name = "${layer}.conv_shortcut.weight"
+        vae_filter(w, name, grid.channels, outputs, 1)?
+        let skip = linear_map(mut gpu, w, name, x, grid.channels)?
+        let offset = vae_vector(w, "${layer}.conv_shortcut.bias", outputs)?
+        vae_residual(mut y, skip, bias, offset)
+    }
+    y
+}
+
+priv fn vae_resnets(mut gpu: Gpu, w: Weights, layer: str, x: [f32], grid: VaeGrid, outputs: u64, count: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let y = vae_resnet(mut gpu, w, "${layer}.resnets.0", x, grid, outputs)?
+    let next = VaeGrid { channels: outputs, ..grid }
+    for i in 1..count {
+        y = vae_resnet(mut gpu, w, "${layer}.resnets.$i", y, next, outputs)?
+    }
+    y
+}
+
+// One unrestricted spatial attention head between two residual blocks. The
+// whole latent grid participates even when the spatial stages run in bands.
+priv fn vae_mid(mut gpu: Gpu, w: Weights, side: str, x: [f32], grid: VaeGrid) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    progress("VAE $side: spatial attention")?
+    let base = "${side}.mid_block"
+    let layer = "${base}.attentions.0"
+    let c = grid.channels
+    let residual = vae_resnet(mut gpu, w, "${base}.resnets.0", x, grid, c)?
+    let attended = {
+        let (q, k, v) = {
+            let gamma = vae_vector(w, "${layer}.norm.gamma", c)?
+            let norm = vae_normalize(mut gpu, residual, gamma, [], false)?
+            let qkv = vae_pointwise(mut gpu, w, "${layer}.to_qkv", norm, c, 3 * c)?
+            vae_split_qkv(qkv, c)
+        }
+        attention(mut gpu, q, k, v, 1, 1, c, [])?
+    }
+    let proj = vae_pointwise(mut gpu, w, "${layer}.proj", attended, c, c)?
+    vae_residual(mut proj, residual, [], [])
+    vae_resnet(mut gpu, w, "${base}.resnets.1", proj, grid, c)?
+}
+
+priv fn vae_head(mut gpu: Gpu, w: Weights, side: str, x: [f32], grid: VaeGrid, outputs: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let y = vae_activated_conv(mut gpu, w, side, "_out", x, grid, [], outputs)?
+    let bias = vae_vector(w, "${side}.conv_out.bias", outputs)?
+    add_bias(mut y, bias)
+    y
+}
+
+// The first four encoder stages end in a 3x3 with stride 2. A halo of three
+// output rows covers the stem, four residual convolutions and the asymmetric
+// downsampler. Keeping the crop on the stride lattice avoids half-pixel seams.
+priv fn vae_down(mut gpu: Gpu, w: Weights, stage: u64, x: [f32], grid: VaeGrid, outputs: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let layer = "encoder.down_blocks.$stage"
+    let sampler = "${layer}.downsampler.resample.1"
+    let bias = vae_vector(w, "${sampler}.bias", outputs)?
+    let stem_weight = if stage == 0 {
+        vae_filter(w, "encoder.conv_in.weight", 4, 96, 3)?
+        vae_stem_order(w.load("encoder.conv_in.weight")?)
+    } else { Vec.new<f32>() }
+    let stem_bias = if stage == 0 { vae_vector(w, "encoder.conv_in.bias", 96)? } else { Vec.new<f32>() }
+    let height = grid.height / 2
+    let width = grid.width
+    let source_row = width * grid.channels
+    let dest_row = width / 2 * outputs
+    let step = vae_step(height, 2 * width * outputs, 3)
+    let dst = if step == height { Vec.new<f32>() } else { Vec.filled<f32>(height * dest_row, 0.0) }
+    let first: u64 = 0
+    while first < height {
+        let last = std.num.min(first + step, height)
+        let lo = first.saturating_sub(3)
+        let hi = std.num.min(last + 3, height)
+        progress("VAE encoder ${stage + 1}/5: rows ${first + 1}–$last of $height")?
+        let input = x[lo * 2 * source_row..hi * 2 * source_row]
+        let rows = (hi - lo) * 2
+        let stem = if stage == 0 {
+            vae_stem(mut gpu, input, width, rows, stem_weight, stem_bias)?
+        } else { Vec.new<f32>() }
+        let skip = if stage == 0 { stem.view_of() } else { input }
+        let channels = if stage == 0 { 96 } else { grid.channels }
+        let band = VaeGrid { width, height: rows, channels }
+        let hidden = vae_resnets(mut gpu, w, layer, skip, band, outputs, 2)?
+        let middle = VaeGrid { channels: outputs, ..band }
+        let down = vae_spatial(mut gpu, w, sampler, hidden, middle, outputs, 2)?
+        vae_down_skip(mut down, skip, width, channels, bias)
+        if step == height { return down }
+        dst.items.copy_from_slice(first * dest_row, down, (first - lo) * dest_row, (last - first) * dest_row)
+        first = last
+    }
+    dst
+}
+
+pub fn vae_encode(mut gpu: Gpu, w: Weights, pixels: Pixels) -> Latent
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let width = pixels.width
+    let height = pixels.height
+    if width == 0 || height == 0 || width % 16 != 0 || height % 16 != 0 || width.saturating_mul(height).saturating_mul(4) != pixels.rgba.len() {
+        fail .Invalid("VAE needs an RGBA image with both dimensions divisible by 16")
+    }
+    let grid = VaeGrid { width, height, channels: 4 }
+    let x = vae_image_values(pixels.rgba)
+    let widths: [u64; 4] = [96, 192, 384, 768]
+    for i in 0..4 {
+        x = vae_down(mut gpu, w, i, x, grid, widths[i])?
+        grid = VaeGrid { width: grid.width / 2, height: grid.height / 2, channels: widths[i] }
+    }
+    progress("VAE encoder 5/5: latent projection")?
+    let final_block = vae_resnets(mut gpu, w, "encoder.down_blocks.4", x, grid, 768, 2)?
+    // Unlike the last decoder block, the last encoder block has a unit skip.
+    vae_residual(mut final_block, x, [], [])
+    let mid = vae_mid(mut gpu, w, "encoder", final_block, grid)?
+    let moments = vae_head(mut gpu, w, "encoder", mid, grid, 128)?
+    // The posterior mode only depends on the first half of quant_conv's rows.
+    vae_filter(w, "quant_conv.weight", 128, 128, 1)?
+    let means = linear_rows(mut gpu, w, "quant_conv.weight", moments, 128, 0, 64)?
+    let bias = vae_vector(w, "quant_conv.bias", 128)?
+    vae_standardize(mut means, bias[..64])?
+    Latent { width: grid.width, height: grid.height, data: means }
+}
+
+// Process the last three resnets and output head before assembling the image.
+// This avoids materializing a [2048,2048,288] (4.5 GiB) feature map.
+priv fn vae_tail(mut gpu: Gpu, w: Weights, x: [f32], grid: VaeGrid) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let hidden = vae_resnets(mut gpu, w, "decoder.up_blocks.4", x, grid, 144, 3)?
+    vae_head(mut gpu, w, "decoder", hidden, VaeGrid { channels: 144, ..grid }, 4)?
+}
+
+priv fn vae_up(mut gpu: Gpu, w: Weights, stage: u64, x: [f32], grid: VaeGrid, outputs: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let layer = "decoder.up_blocks.$stage"
+    let sampler = "${layer}.upsampler.resample.1"
+    let bias = vae_vector(w, "${sampler}.bias", outputs)?
+    let width = grid.width
+    let height = grid.height
+    let tail = stage == 3
+    // Measured in source rows: 1 tap radius for the virtual upsample; with
+    // the final 7 full-resolution convolutions it is ceil((1 + 7) / 2).
+    let border: u64 = if tail { 4 } else { 1 }
+    let halo = 6 + border
+    let source_row = width * grid.channels
+    let mid_row = width * outputs
+    let dest_row = width * 4 * (if tail { 4 } else { outputs })
+    let step = vae_step(height, source_row, halo)
+    let up_step = vae_step(height, mid_row * 4, border)
+    let single = step == height && up_step == height
+    let dst = if single { Vec.new<f32>() } else { Vec.filled<f32>(height * dest_row, 0.0) }
+    let first: u64 = 0
+    while first < height {
+        let last = std.num.min(height, first + step)
+        let lo = first.saturating_sub(halo)
+        let hi = std.num.min(height, last + halo)
+        progress("VAE decoder ${stage + 1}/5: rows ${first + 1}–$last of $height")?
+        let input = x[lo * source_row..hi * source_row]
+        let band = VaeGrid { height: hi - lo, ..grid }
+        let hidden = vae_resnets(mut gpu, w, layer, input, band, outputs, 3)?
+        // Split the 4x larger output separately, reusing the coarser work.
+        let a = first
+        while a < last {
+            let b = std.num.min(last, a + up_step)
+            let start = a.saturating_sub(border)
+            let stop = std.num.min(height, b + border)
+            let core = hidden.view_of()[(start - lo) * mid_row..(stop - lo) * mid_row]
+            let size = VaeGrid { width, height: stop - start, channels: outputs }
+            let up = vae_spatial(mut gpu, w, sampler, core, size, outputs, 0)?
+            vae_up_skip(mut up, x[start * source_row..stop * source_row], width, stage, bias)
+            let result = if tail {
+                progress("VAE decoder 5/5: RGBA rows ${a * 2 + 1}–${b * 2} of ${height * 2}")?
+                let full = VaeGrid { width: width * 2, height: (stop - start) * 2, channels: outputs }
+                vae_tail(mut gpu, w, up, full)?
+            } else { up }
+            if single { return result }
+            dst.items.copy_from_slice(a * dest_row, result, (a - start) * dest_row, (b - a) * dest_row)
+            a = b
+        }
+        first = last
+    }
+    dst
+}
+
+pub fn vae_decode(mut gpu: Gpu, w: Weights, latent: Latent) -> Pixels
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let width = latent.width
+    let height = latent.height
+    if width == 0 || height == 0 || width.saturating_mul(height).saturating_mul(64) != latent.data.len() {
+        fail .Invalid("VAE needs a nonempty latent with 64 channels")
+    }
+    let grid = VaeGrid { width, height, channels: 1152 }
+    let x = {
+        let z = vae_unscale(latent.data)?
+        let projected = vae_pointwise(mut gpu, w, "post_quant_conv", z, 64, 64)?
+        let input = VaeGrid { width, height, channels: 64 }
+        let conv = vae_spatial(mut gpu, w, "decoder.conv_in", projected, input, 1152, 1)?
+        add_bias(mut conv, vae_vector(w, "decoder.conv_in.bias", 1152)?)
+        vae_mid(mut gpu, w, "decoder", conv, grid)?
+    }
+    let widths: [u64; 4] = [1152, 1152, 576, 288]
+    for i in 0..4 {
+        x = vae_up(mut gpu, w, i, x, grid, widths[i])?
+        grid = VaeGrid { width: grid.width * 2, height: grid.height * 2, channels: widths[i] }
+    }
+    Pixels { width: grid.width, height: grid.height, rgba: vae_pixels(x)? }
+}

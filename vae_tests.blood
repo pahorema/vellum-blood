@@ -1,0 +1,94 @@
+namespace studio
+
+test "vae preserves straight alpha and clips decoded pixels with ties to even" {
+    let input: Vec<u8> = [193, 47, 201, 0, 0, 255, 17, 127]
+    let x = vae_image_values(input)
+    assert x[0] > 0.5
+    assert x[3] == -1.0
+    assert vae_pixels(x)? == input
+    let outside: Vec<f32> = [-1.25, 0.0, 1.5, 0.5]
+    let clipped: Vec<u8> = [0, 128, 255, 191]
+    assert vae_pixels(outside)? == clipped
+    let bad: Vec<f32> = [std.f32.NAN]
+    assert (try vae_pixels(bad)).is_err()
+}
+
+test "vae standardizes biased posterior means at every spatial position" {
+    let z = Vec.filled<f32>(128, 0.0)
+    let bias = Vec.filled<f32>(64, 0.0)
+    for i in 0..64 {
+        bias[i] = i.to_f32() / 10.0
+        z[64 + i] = -2.0 * bias[i]
+    }
+    vae_standardize(mut z, bias)?
+    assert (z[0] + 0.16018249).abs() < 0.000001
+    assert (z[5] - 0.64451819).abs() < 0.000001
+    assert (z[39] - 0.42296332).abs() < 0.000001
+    assert (z[63] - 1.64293389).abs() < 0.000001
+    let restored = vae_unscale(z)?
+    for i in 0..64 {
+        assert (restored[i] - bias[i]).abs() < 0.000001
+        assert (restored[64 + i] + bias[i]).abs() < 0.000001
+    }
+}
+
+// Shortcut fixture values from Diffusers QwenImage21AvgDown3D and DupUp3D,
+// permuted back to HWC. The boundaries between spatial/temporal groups matter.
+test "vae downsample averages patches after left temporal padding" {
+    let x = Vec.new<f32>()
+    for i in 0..16 { x.push(i.to_f32()) }
+    let y = Vec.filled<f32>(4, 1.0)
+    let b: Vec<f32> = [1.0, -1.0]
+    provide { std.tasks.PoolTasks } { vae_down_skip(mut y, x, 4, 2, b) }
+    let want: Vec<f32> = [7.0, 6.0, 11.0, 10.0]
+    assert y == want
+    let t = Vec.filled<f32>(8, 1.0)
+    let bt: Vec<f32> = [1.0, -1.0, 3.0, -1.0]
+    provide { std.tasks.PoolTasks } { vae_down_skip(mut t, x, 4, 2, bt) }
+    let padded: Vec<f32> = [2.0, 5.0, 4.0, 6.0, 2.0, 9.0, 4.0, 10.0]
+    assert t == padded
+}
+
+test "vae upsample keeps the last temporal plane then interleaves rows" {
+    let x: Vec<f32> = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    let b: Vec<f32> = [0.0, 0.0]
+    let y = Vec.filled<f32>(16, 0.0)
+    provide { std.tasks.PoolTasks } { vae_up_skip(mut y, x[0..4], 1, 1, b) }
+    let first: Vec<f32> = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 3.0, 2.0, 3.0, 2.0, 3.0]
+    assert y == first
+    y = Vec.filled<f32>(16, 0.0)
+    provide { std.tasks.PoolTasks } { vae_up_skip(mut y, x, 1, 2, b) }
+    let temporal: Vec<f32> = [1.0, 3.0, 1.0, 3.0, 1.0, 3.0, 1.0, 3.0, 5.0, 7.0, 5.0, 7.0, 5.0, 7.0, 5.0, 7.0]
+    assert y == temporal
+    y = Vec.filled<f32>(16, 0.0)
+    provide { std.tasks.PoolTasks } { vae_up_skip(mut y, x, 1, 3, b) }
+    let spatial: Vec<f32> = [0.0, 2.0, 0.0, 2.0, 1.0, 3.0, 1.0, 3.0, 4.0, 6.0, 4.0, 6.0, 5.0, 7.0, 5.0, 7.0]
+    assert y == spatial
+}
+
+test "vae attention splits qkv by channel not spatial position" {
+    let joined: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, -1.0, -2.0, -3.0, -4.0, -5.0, -6.0]
+    let (q, k, v) = vae_split_qkv(joined, 2)
+    let query: Vec<f32> = [1.0, 2.0, -1.0, -2.0]
+    let key: Vec<f32> = [3.0, 4.0, -3.0, -4.0]
+    let value: Vec<f32> = [5.0, 6.0, -5.0, -6.0]
+    assert q == query
+    assert k == key
+    assert v == value
+}
+
+test "vae residual addition repeats channel bias across parallel chunk boundaries" {
+    let width: u64 = 144
+    let n = 457 * width
+    let y = Vec.filled<f32>(n, 0.25)
+    let residual = Vec.filled<f32>(n, 0.75)
+    let bias = Vec.filled<f32>(width, 0.5)
+    bias[143] = 4.0
+    residual[n - 1] = -0.25
+    let offset = Vec.filled<f32>(width, 0.0)
+    offset[143] = -1.0
+    provide { std.tasks.PoolTasks } { vae_residual(mut y, residual, bias, offset) }
+    assert y[143] == 4.0
+    assert y[n - 2] == 1.5
+    assert y[n - 1] == 3.0
+}
