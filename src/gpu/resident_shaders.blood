@@ -1,0 +1,182 @@
+namespace studio
+
+// Borealis rounds sqrt and reciprocal differently from ARM, and its shader
+// FMA can split when compiled with precise. For normal positive variances,
+// both estimates are within a few ULPs. Their exact residuals therefore fit
+// in the low word of the significand product. Compare to the midpoints using
+// integer arithmetic, including the narrower interval below a power of two.
+priv fn inverse_source() -> str {
+    """
+float inverseStd(float d) {
+    uint bits=floatBitsToUint(d);
+    uint root=floatBitsToUint(sqrt(d));
+    const uint one=1u<<23;
+    for(int i=0;i<2;i++) {
+        uint m=one|(root&(one-1u));
+        uint shift=(bits>>23)+150u-2u*(root>>23);
+        int e=int(((one|(bits&(one-1u)))<<shift)-m*m);
+        root+=e>int(m)?1u:e<=-int(m==one?one/2u:m)?0xffffffffu:0u;
+    }
+    uint q=floatBitsToUint(1./uintBitsToFloat(root));
+    int m=int(one|(root&(one-1u)));
+    uint n=one|(q&(one-1u));
+    int err=int(0u-uint(m)*n);
+    q+=2*err>m?1u:(n==one?4:2)*err< -m?0xffffffffu:0u;
+    return uintBitsToFloat(q);
+}
+"""
+}
+
+// One workgroup owns a complete 4096-wide residual row. Retain the CPU
+// implementation's sixteen independent FP32 chains and final lane order;
+// do not substitute a one-pass sum-of-squares approximation to variance.
+priv fn residual_program() -> str {
+    """
+#version 460
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Residual { vec4 x[]; };
+layout(binding=1,std430) readonly buffer Update { vec4 update[]; };
+layout(binding=2,std430) readonly buffer Modulation { vec4 mods[]; };
+layout(binding=3,std430) writeonly buffer Packed { uvec2 packed[]; };
+layout(push_constant) uniform Params { uint prefix,stage; };
+shared float row[4096];
+shared float totals[16];
+shared float mean,inv;
+${inverse_source()}
+uint bf(float x) { uint u=floatBitsToUint(x); return (u+32767u+((u>>16)&1u))>>16; }
+float reduceRow() {
+    precise vec4 v;
+    for(int i=0;i<4;i++) v[i]=(totals[i]+totals[4+i])+(totals[8+i]+totals[12+i]);
+    precise float result=((v.x+v.y)+v.z)+v.w;
+    return result;
+}
+void main() {
+    uint r=gl_WorkGroupID.x,l=gl_LocalInvocationID.x;
+    uint base=r*1024u, param=(r<prefix?4u:0u)*1024u;
+    uint gate=param+(stage==1u?1024u:3072u);
+    uint scale=param+(stage==1u?2048u:0u);
+    for(uint i=l;i<1024u;i+=128u) {
+        vec4 v=x[base+i];
+        if(stage!=0u) {
+            v=fma(mods[gate+i],update[base+i],v);
+            x[base+i]=v;
+        }
+        row[i*4u]=v.x; row[i*4u+1u]=v.y; row[i*4u+2u]=v.z; row[i*4u+3u]=v.w;
+    }
+    if(stage==3u) return;
+    barrier();
+    if(l<16u) {
+        precise float s=0.;
+        for(uint i=l;i<4096u;i+=16u) s+=row[i];
+        totals[l]=s;
+    }
+    barrier();
+    if(l==0u) mean=reduceRow()*(1./4096.);
+    barrier();
+    if(l<16u) {
+        precise float s=0.;
+        for(uint i=l;i<4096u;i+=16u) {
+            precise float u=row[i]-mean;
+            s=fma(u,u,s);
+        }
+        totals[l]=s;
+    }
+    barrier();
+    if(l==0u) {
+        precise float d=reduceRow()*(1./4096.)+1.e-6;
+        precise float gain=inverseStd(d);
+        inv=gain;
+    }
+    barrier();
+    // Two pixels share a fragment lane. Adjacent columns are distributed
+    // between its even/odd lanes; store just the half belonging to this row.
+    uint lane=(r&6u)|((r&8u)<<1u);
+    for(uint i=l;i<512u;i+=128u) {
+        uint a=i*8u;
+        precise vec4 lo=(vec4(row[a],row[a+1],row[a+2],row[a+3])-mean)*inv*mods[scale+i*2u];
+        precise vec4 hi=(vec4(row[a+4],row[a+5],row[a+6],row[a+7])-mean)*inv*mods[scale+i*2u+1u];
+        uint dst=(((r>>4)*8192u+(i>>1)*32u+lane+(i&1u))<<1)+(r&1u);
+        packed[dst]=uvec2(bf(lo.x)|(bf(lo.z)<<16),bf(hi.x)|(bf(hi.z)<<16));
+        packed[dst+16u]=uvec2(bf(lo.y)|(bf(lo.w)<<16),bf(hi.y)|(bf(hi.w)<<16));
+    }
+}
+"""
+}
+
+// Four lanes per 128-channel head. The four pairs of partial sums follow
+// rms_norm exactly. Round only the final rotary output to BF16, which is
+// also the representation used by the prefix cache.
+priv fn head_program() -> str {
+    """
+#version 460
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Input { vec2 x[]; };
+layout(binding=1,std430) readonly buffer Gamma { vec2 weight[]; };
+layout(binding=2,std430) readonly buffer Rotary { vec2 phase[]; };
+layout(binding=3,std430) writeonly buffer Output { uint y[]; };
+layout(push_constant) uniform Params { uint plain; };
+${inverse_source()}
+uint bf(float x) { uint u=floatBitsToUint(x); return (u+32767u+((u>>16)&1u))>>16; }
+void main() {
+    uint r=gl_WorkGroupID.x, l=gl_LocalInvocationID.x;
+    uint a=(r*32u+(l>>2))*64u, lane=l&3u;
+    if(plain!=0u) {
+        for(uint j=l;j<2048u;j+=128u) {
+            uint p=r*2048u+j;
+            vec2 v=x[p];
+            y[p]=bf(v.x)|(bf(v.y)<<16);
+        }
+        return;
+    }
+    precise vec2 sum=vec2(0.);
+    for(uint j=lane;j<64u;j+=4u) {
+        vec2 v=x[a+j];
+        sum=fma(v,v,sum);
+    }
+    precise vec2 pair=sum+subgroupShuffleXor(sum,2u);
+    uint first=gl_SubgroupInvocationID&~3u;
+    vec2 lo=subgroupShuffle(pair,first),hi=subgroupShuffle(pair,first+1u);
+    precise float d=(((lo.x+lo.y)+hi.x)+hi.y)*(1./128.)+1.e-6;
+    precise float inv=inverseStd(d);
+    for(uint j=lane;j<64u;j+=4u) {
+        precise vec2 v=x[a+j]*inv*weight[j];
+        vec2 cs=phase[r*64u+j];
+        precise float real=v.x*cs.x-v.y*cs.y;
+        precise float imag=v.x*cs.y+v.y*cs.x;
+        y[a+j]=bf(real)|(bf(imag)<<16);
+    }
+}
+"""
+}
+
+// The three channel-last BF16 banks are ordered K,V,Q. Transpose K and
+// swizzle Q into the NAX fragment layout once. Only Q changes between strips.
+priv fn fragment_program() -> str {
+    """
+#version 460
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Channels { uint qkv[]; };
+layout(binding=3,std430) writeonly buffer Fragments { uvec4 data[]; };
+layout(push_constant) uniform Params { uint M,N,H,G,first,triangle; float scale; uint width,Qsize,Ksize,offset; };
+void main() {
+    uint id=gl_GlobalInvocationID.x;
+    if(id>=Qsize+2u*Ksize) return;
+    bool q=id<Qsize, k=!q && id<Qsize+Ksize;
+    uint nr=q?M:N, extent=(nr+15u)>>4;
+    uint tile=(q?id:k?id-Qsize:id-Qsize-Ksize)>>5;
+    uint ch=(tile&7u)*16u, row=((tile>>3)%extent)*16u, h=(tile>>3)/extent;
+    uint l=id&31u, r=(l&6u)|((l>>1u)&8u), c=(l&8u)|((l&1u)<<2u);
+    uint bank=q?2u*N+offset:k?0u:N;
+    uvec4 packed=uvec4(0u);
+    for(uint i=0u;i<8u;i++) {
+        uint j=r+(i>>2),t=c+i%4u;
+        uint a=row+(k?t:j),b=ch+(q?(l&1u)*8u+((l>>3)&1u)+i%4u*2u:k?j:t);
+        uint ix=((bank+a)*32u+h)*64u+(b>>1);
+        uint value=a<nr?(qkv[ix]>>((b&1u)*16u))&65535u:0u;
+        packed[i>>1]|=value<<((i&1u)*16u);
+    }
+    data[q?id+2u*Ksize:id-Qsize]=packed;
+}
+"""
+}
