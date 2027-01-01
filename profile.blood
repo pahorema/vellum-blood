@@ -1,0 +1,53 @@
+namespace studio
+
+priv fn measure_data(size: u64) -> Vec<f32> {
+    let data = Vec.with_capacity<f32>(size)
+    for i in 0..size { data.push(((i % 59).to_f32() - 29.0) / 128.0) }
+    data
+}
+
+priv fn timing(label: str, mut samples: Vec<u64>, work: u64) needs { std.sys.Stdio } fails { Fault } {
+    samples.sort()
+    let ns = samples[samples.len() / 2]
+    let us = ns / 1000
+    let rate = work / ns
+    say_line("$label: $us µs median · $rate GFLOP/s including staging and readback")?
+}
+
+priv fn performance() needs { Vk, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let gpu = Gpu.open()?
+    defer Gpu.close(move gpu)
+    let x = measure_data(512 * 2048)
+    let w = measure_data(2048 * 2048)
+    let samples: Vec<u64> = []
+    for i in 0..6 {
+        let begin = std.perf.now_ns()
+        let y = matmul(mut gpu, x, w, 2048)?
+        let elapsed = std.perf.now_ns() - begin
+        if !y[0].is_finite() || y[0] <= 0.0 { fail .Device("Invalid projection output") }
+        if i != 0 { samples.push(elapsed) }
+    }
+    timing("GEMM 512×2048×2048", mut samples, 2 * 512 * 2048 * 2048)?
+    samples.clear()
+    for i in 0..6 {
+        let begin = std.perf.now_ns()
+        let y = attention(mut gpu, x, x, x, 8, 8, 128, [])?
+        let elapsed = std.perf.now_ns() - begin
+        if !y[0].is_finite() { fail .Device("Invalid attention output") }
+        if i != 0 { samples.push(elapsed) }
+    }
+    timing("Attention 1024×8×128", mut samples, 4 * 1024 * 1024 * 8 * 128)?
+    samples.clear()
+    let spec = Matrix { m: 128 * 128, n: 144, k: 144 * 9, kind: 255, width: 128, height: 128, channels: 144, pad: 1 }
+    let input = measure_data(spec.m * spec.channels)
+    let kernel = measure_data(spec.k * spec.n)
+    let out = Vec.filled<f32>(spec.m * spec.n, 0.0)
+    for i in 0..6 {
+        let begin = std.perf.now_ns()
+        submit_matrix(mut gpu, spec, input, [], kernel, mut out.view_of_mut())?
+        let elapsed = std.perf.now_ns() - begin
+        if !out[0].is_finite() { fail .Device("Invalid convolution output") }
+        if i != 0 { samples.push(elapsed) }
+    }
+    timing("Conv 128²×144, 3×3", mut samples, 2 * spec.m * spec.n * spec.k)?
+}
