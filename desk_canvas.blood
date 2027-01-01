@@ -123,13 +123,9 @@ priv fn desk_black_mask(w: u64, h: u64) -> Pixels {
 // A transparent cutout uses alpha as coverage. An opaque image is a luminance mask.
 priv fn desk_convert_mask(mut p: Pixels, preview: bool) {
     let n = p.width * p.height
-    let alpha = false
-    for i in 0..n {
-        if p.rgba[i * 4 + 3] != 255 {
-            alpha = true
-            break
-        }
-    }
+    let alpha = for i in 0..n {
+        if p.rgba[i * 4 + 3] != 255 { break true }
+    } else { false }
     for i in 0..n {
         let at = i * 4
         let level = if alpha { p.rgba[at + 3] } else {
