@@ -10,11 +10,11 @@ test "desk custom schedule and checkpoint isolation" {
     assert (try desk_schedule("1, 0.1, 0")).is_err()
     assert (try desk_schedule("0.4,,0.2")).is_err()
     assert (try desk_schedule("NaN")).is_err()
-    desk_variant(mut f, false)
-    assert f.transformer == "weights/Qwen-Image-2.1-GGUF/qwen-image-2.1-Q4_K_M.gguf"
-    f.transformer = "/local/model.gguf"
-    desk_variant(mut f, true)
-    assert f.transformer == "/local/model.gguf"
+    desk_variant(mut f.models, false)
+    assert f.models.transformer == "weights/Qwen-Image-2.1-GGUF/qwen-image-2.1-Q4_K_M.gguf"
+    f.models.transformer = "/local/model.gguf"
+    desk_variant(mut f.models, true)
+    assert f.models.transformer == "/local/model.gguf"
     desk_size(mut f, 6, 2048)
     assert f.width == "1536" && f.height == "2752"
     assert desk_selected_ratio(f) == .Some(6)
@@ -27,7 +27,7 @@ test "desk custom schedule and checkpoint isolation" {
 test "restoring Turbo does not transfer its eight-step schedule to Standard" {
     let turbo = desk_job(DeskForm {}, "A lighthouse", 1)?
     let form = desk_restore(turbo)
-    desk_variant(mut form, false)
+    desk_variant(mut form.models, false)
     let standard = desk_job(form, "A lighthouse", 2)?
     assert !standard.turbo && schedule(standard, 4096)?.len() == 41
     let custom = desk_restore(Job { turbo: false, steps: 27 })
@@ -41,12 +41,64 @@ test "changing variant and reusing a render keep the selected text and vision en
         desk_choose(mut state, "weights/shared/text_encoder/q4.gguf")?
         state.browser.purpose = .Mmproj
         desk_choose(mut state, "/models/mmproj-Q8_0.gguf")?
-        desk_variant(mut state.form, false)
+        desk_variant(mut state.form.models, false)
         let job = desk_job(state.form, "A portrait", 1)?
         let restored = desk_restore(std.json.decode<Job>(std.json.encode(job))?)
-        assert restored.text_encoder == "weights/shared/text_encoder/q4.gguf"
-        assert restored.mmproj == "/models/mmproj-Q8_0.gguf"
-        assert restored.model == "weights/shared" && restored.transformer == desk_checkpoint(false, 5)
+        assert restored.models.text_encoder == "weights/shared/text_encoder/q4.gguf"
+        assert restored.models.mmproj == "/models/mmproj-Q8_0.gguf"
+        assert restored.models.shared == "weights/shared" && restored.models.transformer == desk_checkpoint(false, 5)
+    }
+}
+
+test "desk remembers model edits without a render and flushes pending changes on close" {
+    provide { std.sys.Host, ui.WindowHost, WorkerHost } {
+        provide { std.sys.MemFs } {
+            let cmds = ui.Cmds.new<DeskMsg>()
+            let s = desk_start("")
+            desk_handle(mut s, .Turbo(false), mut cmds)?
+            desk_handle(mut s, .Checkpoint(7), mut cmds)?
+            desk_handle(mut s, .Change(.Model, "/studio/shared"), mut cmds)?
+            desk_handle(mut s, .Change(.TextEncoder, "/studio/text.gguf"), mut cmds)?
+            s.browser.purpose = .Mmproj
+            desk_choose(mut s, "/studio/vision.gguf")?
+            s.browser.purpose = .Adapter
+            desk_choose(mut s, "/studio/ink.safetensors")?
+            desk_handle(mut s, .Change(.Strength(0), "0.65"), mut cmds)?
+            desk_handle(mut s, .Change(.Negative, "private text"), mut cmds)?
+            desk_handle(mut s, .SaveModels, mut cmds)?
+            let reopened = desk_start("")
+            let j = desk_job(reopened.form, "A pen", 1)?
+            assert !j.turbo && j.transformer == desk_checkpoint(false, 7)
+            assert j.model == "/studio/shared" && j.text_encoder == "/studio/text.gguf"
+            assert j.mmproj == "/studio/vision.gguf" && j.negative.is_empty()
+            assert j.adapters.len() == 1 && j.adapters[0].path == "/studio/ink.safetensors" && j.adapters[0].scale == 0.65
+            desk_handle(mut reopened, .RemoveAdapter(0), mut cmds)?
+            desk_handle(mut reopened, .Change(.TextEncoder, ""), mut cmds)?
+            desk_handle(mut reopened, .Change(.Checkpoint, "/studio/custom.gguf"), mut cmds)?
+            desk_handle(mut reopened, .Close, mut cmds)?
+            let next = desk_start("")
+            assert next.form.models.adapters.is_empty() && next.form.models.text_encoder.is_empty()
+            assert next.form.models.transformer == "/studio/custom.gguf"
+        }
+    }
+}
+
+test "desk recovers only models from old history and prefers later explicit choices" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let old = Job { prompt: "Old prompt", text_encoder: "old.gguf", output: "old.png", seed: 934 }
+        desk_history_save(DeskRecord { job: move old, date: "now" })?
+        let s = desk_start("")
+        assert s.form.models.text_encoder == "old.gguf"
+        assert s.prompt.doc.text().is_empty() && s.form.output.is_empty() && s.reseed
+        desk_set(mut s, .TextEncoder, "")
+        desk_save_models(mut s)?
+        assert desk_start("").form.models.text_encoder.is_empty()
+        store(DESK_MODELS_PATH, "{")?
+        let recovered = desk_start("")
+        assert recovered.bad && recovered.form.models.text_encoder.is_empty()
+        desk_set(mut recovered, .TextEncoder, "new.gguf")
+        desk_save_models(mut recovered)?
+        assert desk_start("").form.models.text_encoder == "new.gguf"
     }
 }
 
@@ -253,15 +305,15 @@ test "desk panels edit settings beside a live prompt" {
             assert state.panel == .Model
             let variant = place.child("model").child("body").child("variant")
             desk_press(mut scene, mut state, variant.child("standard"))?
-            assert !state.form.turbo && state.form.seed == "128"
-            assert state.form.transformer.ends_with("qwen-image-2.1-Q4_K_M.gguf")
+            assert !state.form.models.turbo && state.form.seed == "128"
+            assert state.form.models.transformer.ends_with("qwen-image-2.1-Q4_K_M.gguf")
             desk_test_input(mut scene, mut state, .Focus(variant.child("turbo")))?
             desk_test_input(mut scene, mut state, .Key { key: .Enter })?
-            assert state.form.turbo && state.form.transformer.ends_with("qwen-image-2.1-turbo-Q4_K_M.gguf")
+            assert state.form.models.turbo && state.form.models.transformer.ends_with("qwen-image-2.1-turbo-Q4_K_M.gguf")
             let encoder = place.child("model").child("body").child("encoder").child("entry")
             desk_press(mut scene, mut state, encoder.child("path"))?
             desk_test_input(mut scene, mut state, .Commit { text: "/models/te.gguf" })?
-            assert state.form.text_encoder == "/models/te.gguf"
+            assert state.form.models.text_encoder == "/models/te.gguf"
             desk_press(mut scene, mut state, desk_prompt_id())?
             desk_test_input(mut scene, mut state, .Commit { text: "Dusk" })?
             assert state.prompt.doc.text() == "Dusk" && state.panel == .Model

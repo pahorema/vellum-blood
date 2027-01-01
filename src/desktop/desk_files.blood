@@ -116,9 +116,9 @@ priv fn desk_pick(mut s: DeskState, purpose: DeskPick) needs { std.sys.Fs, std.s
     desk_places(mut s.browser)
     let path = match purpose {
         .TextEncoder | .Mmproj => {
-            let folder = "${s.form.model}/text_encoder"
+            let folder = "${s.form.models.shared}/text_encoder"
             if std.sys.Fs.exists(folder) ?? false { move folder }
-            else if std.sys.Fs.exists(s.form.model) ?? false { s.form.model.clone() }
+            else if std.sys.Fs.exists(s.form.models.shared) ?? false { s.form.models.shared.clone() }
             else { "." }
         }
         .Model | .Checkpoint | .Adapter => if std.sys.Fs.exists("weights") ?? false { "weights" } else { "." }
@@ -132,14 +132,18 @@ priv fn desk_choose(mut s: DeskState, path: str) needs { std.sys.Fs, ui.WindowHo
     match s.browser.purpose {
         .Reference => desk_add(mut s, path)?
         .Mask => desk_mask(mut s, path)?
-        .Model => s.form.model = path.clone()
-        .TextEncoder => s.form.text_encoder = path.clone()
-        .Mmproj => s.form.mmproj = path.clone()
+        .Model => desk_set(mut s, .Model, path.clone())
+        .TextEncoder => desk_set(mut s, .TextEncoder, path.clone())
+        .Mmproj => desk_set(mut s, .Mmproj, path.clone())
         .Adapter => {
             if !path.ends_with(".safetensors") { fail .Invalid("Choose a LoRA .safetensors file.") }
-            s.form.adapters.push(DeskAdapter { path: path.clone() })
+            s.form.models.adapters.push(DeskAdapter { path: path.clone() })
+            s.models_dirty = true
         }
-        .Checkpoint => s.form.transformer = if path.ends_with(".safetensors") { std.path.parent(path) ?? "." } else { path.clone() }
+        .Checkpoint => {
+            let selected = if path.ends_with(".safetensors") { std.path.parent(path) ?? "." } else { path.clone() }
+            desk_set(mut s, .Checkpoint, move selected)
+        }
         .Embeddings => s.form.embeddings = path.clone()
         .NegativeEmbeddings => s.form.negative_embeddings = path.clone()
         .Latents => s.form.latents = path.clone()
@@ -160,9 +164,9 @@ priv fn desk_go(mut s: DeskState, path: str) needs { std.sys.Fs, ui.WindowHost, 
 }
 
 priv fn desk_scan(mut s: DeskState) needs { std.sys.Fs } {
-    for i in 0..12 { s.installed[i] = std.sys.Fs.exists(desk_checkpoint(s.form.turbo, i)) ?? false }
+    for i in 0..12 { s.installed[i] = std.sys.Fs.exists(desk_checkpoint(s.form.models.turbo, i)) ?? false }
     s.installed[12] = false
-    let files = std.sys.Fs.list(desk_checkpoint(s.form.turbo, 12)) ?? return
+    let files = std.sys.Fs.list(desk_checkpoint(s.form.models.turbo, 12)) ?? return
     for entry in files {
         if entry.name.ends_with(".safetensors") { s.installed[12] = true }
     }

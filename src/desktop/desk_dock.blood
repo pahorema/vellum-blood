@@ -89,13 +89,13 @@ priv fn desk_chips(mut v: ui.View<DeskMsg>, s: DeskState, f: DeskFrame) {
             if widths[1] > 120.0 && w > 0.0 && ratio.is_some() { desk_label(mut v, "${desk_ellipsis(form.width, 5)} × ${desk_ellipsis(form.height, 5)}", 13.0, DESK_BODY, DESK_SOFT) }
         }
         desk_chip(mut v, s, .Model, "model", "Model · Ctrl 2", widths[2]) { mut v =>
-            desk_icon(mut v, if form.turbo { .Bolt } else { .Layers }, DESK_SOFT)
-            if widths[2] > 60.0 { desk_label(mut v, if form.turbo { "Turbo" } else { "Standard" }, 13.5, DESK_MEDIUM, DESK_TEXT) }
+            desk_icon(mut v, if form.models.turbo { .Bolt } else { .Layers }, DESK_SOFT)
+            if widths[2] > 60.0 { desk_label(mut v, if form.models.turbo { "Turbo" } else { "Standard" }, 13.5, DESK_MEDIUM, DESK_TEXT) }
         }
         desk_chip(mut v, s, .Tuning, "tuning", "Seed, steps, guidance · Ctrl 3", widths[3]) { mut v =>
             desk_icon(mut v, .Sliders, DESK_SOFT)
             if widths[3] > 60.0 {
-                let steps = if !form.sigmas.trim().is_empty() { "Custom" } else if form.turbo { "8 steps" } else { "${desk_ellipsis(form.steps, 4)} steps" }
+                let steps = if !form.sigmas.trim().is_empty() { "Custom" } else if form.models.turbo { "8 steps" } else { "${desk_ellipsis(form.steps, 4)} steps" }
                 desk_label(mut v, steps, 13.5, DESK_MEDIUM, DESK_TEXT)
             }
         }

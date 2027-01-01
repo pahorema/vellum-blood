@@ -1,5 +1,25 @@
 namespace studio
 
+priv const DESK_MODELS_PATH: str = ".studio/models.json"
+
+priv fn desk_load_models(mut s: DeskState) needs { std.sys.Fs } fails { Fault } {
+    if std.sys.Fs.exists(DESK_MODELS_PATH) ?? false {
+        let raw = fetch_text(DESK_MODELS_PATH)?
+        s.form.models = std.json.decode<DeskModels>(raw) ?? fail .Invalid("Cannot read model preferences in $DESK_MODELS_PATH. Using defaults.")
+    } else if !s.history.is_empty() {
+        // Workspaces from before model preferences already have a last successful run.
+        s.form.models = desk_models_from_job(s.history[s.history.len() - 1].job)
+    }
+}
+
+priv fn desk_save_models(mut s: DeskState) needs { std.sys.Fs } fails { Fault } {
+    if !s.models_dirty { return }
+    // Report a failed write once, not on every timer tick.
+    s.models_dirty = false
+    mkdir(".studio")?
+    store(DESK_MODELS_PATH, std.json.encode(s.form.models))?
+}
+
 priv fn desk_history_load() -> Vec<DeskRecord> needs { std.sys.Fs } {
     let records: Vec<DeskRecord> = []
     let files = std.sys.Fs.list(".studio/gallery") ?? return move records
@@ -160,6 +180,7 @@ priv fn desk_restore_result(mut s: DeskState) needs { std.sys.Fs, ui.WindowHost 
     }
     desk_dispose_refs(s.host, s.refs)
     s.form = desk_restore(entry.job)
+    s.models_dirty = true
     // The same settings only give the same picture with the same seed.
     s.reseed = false
     s.advanced = !entry.job.embeddings.is_empty() || !entry.job.negative_embeddings.is_empty() || !entry.job.latents.is_empty()

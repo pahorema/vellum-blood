@@ -50,12 +50,18 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
             cmds.focus(desk_prompt_id())
         }
         .Turbo(turbo) => {
-            desk_variant(mut s.form, turbo)
+            desk_variant(mut s.form.models, turbo)
+            s.models_dirty = true
             desk_scan(mut s)
         }
-        .RemoveAdapter(ix) => { let _ = s.form.adapters.remove(ix) ?? return }
+        .RemoveAdapter(ix) => {
+            let _ = s.form.models.adapters.remove(ix) ?? return
+            s.models_dirty = true
+        }
+        .SaveModels => desk_save_models(mut s)?
         .Checkpoint(ix) => {
-            s.form.transformer = desk_checkpoint(s.form.turbo, ix)
+            let path = desk_checkpoint(s.form.models.turbo, ix)
+            desk_set(mut s, .Checkpoint, move path)
             if !s.installed[ix] { desk_note(mut s, "${desk_quant(ix)} is not on this computer. Pick a file you have, or download it first.", true) }
         }
         .Preset(resolution) => {
@@ -152,13 +158,19 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
         .Stop => desk_cancel(mut s)
         .Tick => {
             desk_tick(mut s)?
-            if s.closing && s.folder.is_empty() { cmds.quit() }
+            if s.closing && s.folder.is_empty() {
+                desk_save_models(mut s)?
+                cmds.quit()
+            }
             if s.folder.is_empty() && s.modal == .Exit { s.modal = .None }
         }
         .Detail => s.modal = .Detail
         .ClearNote => desk_note(mut s, "", false)
         .Dismiss => s.modal = .None
-        .Close => if s.folder.is_empty() { cmds.quit() } else { s.modal = .Exit }
+        .Close => {
+            desk_save_models(mut s)?
+            if s.folder.is_empty() { cmds.quit() } else { s.modal = .Exit }
+        }
         .StopAndClose => {
             s.closing = true
             s.modal = .None
@@ -181,6 +193,8 @@ priv fn desk_window(s: DeskState, mut sh: ui.app.Shell<u64, DeskMsg>) {
     sh.on_close(.Close)
     sh.on_quit(.Close)
     if s.host == 0 { sh.frame() }
+    // Coalesce typing and slider drags. Closing the window flushes immediately.
+    if s.models_dirty { sh.every("models", std.time.millis(350), .SaveModels) }
     if !s.folder.is_empty() { sh.every("renderer", std.time.millis(200), .Tick) }
     if s.printed < 4 { sh.every("prints", std.time.millis(20), .Print) }
     else if desk_wanted(s).is_some() { sh.every("thumbnails", std.time.millis(30), .Thumbnail) }
@@ -189,6 +203,7 @@ priv fn desk_window(s: DeskState, mut sh: ui.app.Shell<u64, DeskMsg>) {
 
 priv fn desk_start(executable: str) -> DeskState needs { std.sys.Fs } {
     let state = DeskState { executable: executable.clone(), history: desk_history_load() }
+    if (try desk_load_models(mut state)) is .Err(err) { desk_note(mut state, describe(err), true) }
     for _i in 0..state.history.len() { state.thumbnails.push(DeskPhoto {}) }
     move state
 }

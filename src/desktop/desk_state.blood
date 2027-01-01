@@ -28,6 +28,7 @@ priv enum DeskMsg {
     Turbo(bool)
     Checkpoint(u64)
     RemoveAdapter(u64)
+    SaveModels
     Preset(u64)
     Ratio(u64)
     SwapDimensions
@@ -141,6 +142,7 @@ priv struct DeskState {
     modal: DeskModal = .None
     browser: DeskBrowser = DeskBrowser {}
     form: DeskForm = DeskForm {}
+    models_dirty: bool = false
     installed: [bool; 13] = [false; 13]
     prompt: DeskPrompt = DeskPrompt {}
     reseed: bool = true
@@ -186,12 +188,13 @@ priv struct DeskState {
 }
 
 priv fn desk_set(mut s: DeskState, field: DeskField, move value: str) {
+    if field is .Checkpoint | .Model | .TextEncoder | .Mmproj | .Strength(_) { s.models_dirty = true }
     match field {
         .Negative => s.form.negative = move value
-        .Checkpoint => s.form.transformer = move value
-        .Model => s.form.model = move value
-        .TextEncoder => s.form.text_encoder = move value
-        .Mmproj => s.form.mmproj = move value
+        .Checkpoint => s.form.models.transformer = move value
+        .Model => s.form.models.shared = move value
+        .TextEncoder => s.form.models.text_encoder = move value
+        .Mmproj => s.form.models.mmproj = move value
         .Output => s.form.output = move value
         .Steps => s.form.steps = move value
         .Seed => {
@@ -218,7 +221,7 @@ priv fn desk_set(mut s: DeskState, field: DeskField, move value: str) {
         }
         .Lettering => s.form.lettering = move value
         .Style => s.form.style = move value
-        .Strength(i) => s.form.adapters[i].scale = move value
+        .Strength(i) => s.form.models.adapters[i].scale = move value
     }
 }
 

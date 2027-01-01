@@ -9,20 +9,27 @@ priv enum DeskField {
 @derive(Copy, Eq)
 priv enum DeskAid { Identity, Product, Extract, Remove, Style, Type, Compose, Layer, Example(u64) }
 
+@derive(std.Json)
 priv struct DeskAdapter {
     path: str
     scale: str = "1.0"
 }
 
-priv struct DeskForm {
-    negative: str = ""
-    adapters: Vec<DeskAdapter> = []
-    prompt_batch: bool = false
+// Only the Model panel persists between sessions, never the rest of the form.
+@derive(std.Json)
+priv struct DeskModels {
     turbo: bool = true
-    model: str = SHARED_MODEL
+    shared: str = SHARED_MODEL
     transformer: str = DEFAULT_DIT
     text_encoder: str = ""
     mmproj: str = ""
+    adapters: Vec<DeskAdapter> = []
+}
+
+priv struct DeskForm {
+    models: DeskModels = DeskModels {}
+    negative: str = ""
+    prompt_batch: bool = false
     width: str = "1024"
     height: str = "1024"
     resolution: str = "1024"
@@ -43,18 +50,23 @@ priv struct DeskForm {
     style: str = ""
 }
 
+priv fn desk_models_from_job(j: Job) -> DeskModels {
+    let adapters = Vec.with_capacity<DeskAdapter>(j.adapters.len())
+    for adapter in j.adapters { adapters.push(DeskAdapter { path: adapter.path.clone(), scale: "${adapter.scale}" }) }
+    DeskModels {
+        turbo: j.turbo, shared: j.model.clone(), transformer: j.transformer.clone()
+        text_encoder: j.text_encoder.clone(), mmproj: j.mmproj.clone(), adapters: move adapters
+    }
+}
+
 priv fn desk_restore(j: Job) -> DeskForm {
     let sigmas = ""
     for value in j.sigmas {
         if !sigmas.is_empty() { sigmas.push(", ") }
         sigmas.push("$value")
     }
-    let adapters: Vec<DeskAdapter> = []
-    for adapter in j.adapters { adapters.push(DeskAdapter { path: adapter.path.clone(), scale: "${adapter.scale}" }) }
     DeskForm {
-        negative: j.negative.clone(), turbo: j.turbo, model: j.model.clone(), transformer: j.transformer.clone()
-        text_encoder: j.text_encoder.clone(), mmproj: j.mmproj.clone()
-        adapters, prompt_batch: !j.more_prompts.is_empty()
+        models: desk_models_from_job(j), negative: j.negative.clone(), prompt_batch: !j.more_prompts.is_empty()
         width: "${j.width}", height: "${j.height}", resolution: "${j.resolution}"
         steps: if j.turbo || !j.sigmas.is_empty() { "40" } else { "${j.steps}" }
         seed: "${j.seed}", count: "${j.count}", cfg: "${j.cfg}", sigmas: move sigmas
@@ -88,7 +100,7 @@ priv fn desk_checkpoint(turbo: bool, ix: u64) -> str {
     "$root-GGUF/$file-${desk_quant(ix)}.gguf"
 }
 
-priv fn desk_variant(mut f: DeskForm, turbo: bool) {
+priv fn desk_variant(mut f: DeskModels, turbo: bool) {
     if turbo == f.turbo { return }
     for i in 0..13 {
         if f.transformer == desk_checkpoint(f.turbo, i) {
@@ -180,18 +192,19 @@ priv fn desk_job(f: DeskForm, prompt: str, stamp: i64) -> Job fails { Fault } {
             if i == 0 { caption = parts[i].trim() } else { more_prompts.push(desk_caption(parts[i], f.rgba)) }
         }
     }
-    let adapters: Vec<AdapterSpec> = []
-    for adapter in f.adapters {
+    let models: view DeskModels = f.models
+    let adapters = Vec.with_capacity<AdapterSpec>(models.adapters.len())
+    for adapter in models.adapters {
         let scale = std.num.parse_f64(adapter.scale.trim()) ?? fail .Invalid("Enter a numeric adapter strength.")
         adapters.push(AdapterSpec { path: adapter.path.clone(), scale })
     }
     let output = f.output.trim()
     let sigmas = desk_schedule(f.sigmas)?
-    let steps = if !sigmas.is_empty() { sigmas.len() } else if f.turbo { 8 } else { desk_number(f.steps, "Steps")? }
+    let steps = if !sigmas.is_empty() { sigmas.len() } else if models.turbo { 8 } else { desk_number(f.steps, "Steps")? }
     Job {
         prompt: desk_caption(caption, f.rgba), more_prompts, adapters
-        negative: f.negative.clone(), turbo: f.turbo, model: f.model.trim(), transformer: f.transformer.trim()
-        text_encoder: f.text_encoder.trim(), mmproj: f.mmproj.trim()
+        negative: f.negative.clone(), turbo: models.turbo, model: models.shared.trim(), transformer: models.transformer.trim()
+        text_encoder: models.text_encoder.trim(), mmproj: models.mmproj.trim()
         width: desk_number(f.width, "Width")?, height: desk_number(f.height, "Height")?, resolution: desk_number(f.resolution, "Resolution")?
         steps, seed: desk_number(f.seed, "Seed")?, count: desk_number(f.count, "Count")?, cfg, sigmas: move sigmas, cache: f.cache
         output: if output.is_empty() { "outputs/vellum-$stamp.png" } else { move output }

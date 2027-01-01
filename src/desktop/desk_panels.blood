@@ -86,7 +86,7 @@ priv fn desk_variant_card(mut v: ui.View<DeskMsg>, key: str, title: str, detail:
 
 priv fn desk_weight_button(mut v: ui.View<DeskMsg>, s: DeskState, i: u64, width: f32) {
     let label = desk_quant(i)
-    let on = s.form.transformer == desk_checkpoint(s.form.turbo, i)
+    let on = s.form.models.transformer == desk_checkpoint(s.form.models.turbo, i)
     let (style, _) = desk_tone(mut v, if on { .Picked } else { .Quiet }, 9.0)
     v.row(label, ui.Box { w: desk_fixed(width), h: desk_fixed(32.0), align: .Center, justify: .Center, gap: 7.0, style }) { mut v =>
         if s.installed[i] {
@@ -101,7 +101,7 @@ priv fn desk_weight_button(mut v: ui.View<DeskMsg>, s: DeskState, i: u64, width:
 }
 
 priv fn desk_model_panel(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
-    let f: view DeskForm = s.form
+    let f: view DeskModels = s.form.models
     desk_head(mut v, "Model", "Qwen-Image 2.1")
     v.row("variant", ui.Box { gap: 8.0 }) { mut v =>
         desk_variant_card(mut v, "turbo", "Turbo", "8 steps, fast", .Bolt, f.turbo, (width - 8.0) * 0.5, true)
@@ -124,7 +124,7 @@ priv fn desk_model_panel(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
     }
     desk_path_input(mut v, "path", "Transformer file or folder", "Selected variant’s transformer/", .Checkpoint, f.transformer, .Checkpoint)
     desk_rule(mut v, "rule")
-    desk_path_input(mut v, "shared", "Shared folder · processor, text encoder and VAE", SHARED_MODEL, .Model, f.model, .Model)
+    desk_path_input(mut v, "shared", "Shared folder · processor, text encoder and VAE", SHARED_MODEL, .Model, f.shared, .Model)
     desk_path_input(mut v, "encoder", "Qwen3-VL 8B text encoder · GGUF or Safetensors", "Use shared text_encoder/", .TextEncoder, f.text_encoder, .TextEncoder)
     desk_path_input(mut v, "mmproj", "Vision encoder · mmproj GGUF for references", "Use built-in or shared vision weights", .Mmproj, f.mmproj, .Mmproj)
     desk_rule(mut v, "rule2")
@@ -172,7 +172,7 @@ priv fn desk_tuning_panel(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
     desk_toggle(mut v, "reseed", "New seed for every run", s.reseed, .Reseed)
     desk_rule(mut v, "rule")
     let custom = !f.sigmas.trim().is_empty()
-    if f.turbo || custom {
+    if f.models.turbo || custom {
         v.row("steps", ui.Box { h: desk_fixed(26.0), align: .Center }) { mut v =>
             desk_label(mut v, "Steps", 13.5, DESK_MEDIUM, DESK_TEXT)
             v.space()
