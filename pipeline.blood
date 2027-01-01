@@ -41,6 +41,7 @@ priv fn denoise(mut gpu: Gpu, w: Weights, job: Job, refs: [Latent], ctx: Context
     for i in 0..grid.len() - 1 {
         let begin = std.perf.now_ns()
         let label = "Image ${batch + 1}/${job.count} · step ${i + 1}/${grid.len() - 1}"
+        store("$dir/stage", label)?
         progress(label)?
         let t = grid[i]
         let positive = predict(mut gpu, w, ctx, refs, z, t, mut positive_cache, job.cache)?
@@ -106,7 +107,9 @@ priv fn render(mut gpu: Gpu, job: Job, dir: str) -> str
         } else { read_latent(job.latents, width / 16, height / 16)? }
         denoise(mut gpu, w, job, refs, ctx, uncond, mut positive_cache, mut negative_cache, mut z, grid, dir, batch)?
         let started = std.perf.now_ns()
-        progress("Decoding image ${batch + 1}/${job.count}")?
+        let label = "Decoding image ${batch + 1}/${job.count}"
+        store("$dir/stage", label)?
+        progress(label)?
         if job.save_latents { save_latent("$path.latents.safetensors", z)? }
         let result = decode(mut gpu, job.model, z)?
         progress("Writing $path")?
@@ -130,5 +133,6 @@ priv fn run_job(dir: str) -> str needs { Vk, Disk, std.Unsafe, std.sys.Fs, std.t
     progress("Opening Vulkan compute device")?
     let gpu = Gpu.open()?
     defer Gpu.close(move gpu)
+    gpu.cancel_path = "$dir/cancel"
     render(mut gpu, job, dir)?
 }

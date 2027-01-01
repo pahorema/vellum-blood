@@ -42,6 +42,7 @@ priv fn vae_spatial(mut gpu: Gpu, w: Weights, layer: str, x: [f32], grid: VaeGri
 
 priv fn vae_activated_conv(mut gpu: Gpu, w: Weights, layer: str, suffix: str, x: [f32], grid: VaeGrid, bias: [f32], outputs: u64) -> Vec<f32>
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    check_cancel(mut gpu)?
     let name = "${layer}.conv${suffix}.weight"
     vae_filter(w, name, grid.channels, outputs, 3)?
     let factors = vae_vector(w, "${layer}.norm${suffix}.gamma", grid.channels)?
@@ -134,7 +135,7 @@ priv fn vae_down(mut gpu: Gpu, w: Weights, stage: u64, x: [f32], grid: VaeGrid, 
     let width = grid.width
     let source_row = width * grid.channels
     let dest_row = width / 2 * outputs
-    let step = vae_step(height, 2 * width * outputs, 3)
+    let step = vae_step(height, VAE_BAND_FLOATS / (2 * width * outputs), 3)
     let dst = if step == height { Vec.new<f32>() } else { Vec.filled<f32>(height * dest_row, 0.0) }
     let first: u64 = 0
     while first < height {
@@ -212,8 +213,8 @@ priv fn vae_up(mut gpu: Gpu, w: Weights, stage: u64, x: [f32], grid: VaeGrid, ou
     let source_row = width * grid.channels
     let mid_row = width * outputs
     let dest_row = width * 4 * (if tail { 4 } else { outputs })
-    let step = vae_step(height, source_row, halo)
-    let up_step = vae_step(height, mid_row * 4, border)
+    let step = vae_step(height, VAE_BAND_FLOATS / source_row, halo)
+    let up_step = vae_step(height, VAE_BAND_FLOATS / (mid_row * 4), border)
     let single = step == height && up_step == height
     let dst = if single { Vec.new<f32>() } else { Vec.filled<f32>(height * dest_row, 0.0) }
     let first: u64 = 0
@@ -249,6 +250,68 @@ priv fn vae_up(mut gpu: Gpu, w: Weights, stage: u64, x: [f32], grid: VaeGrid, ou
     dst
 }
 
+priv fn vae_expand(mut gpu: Gpu, w: Weights, x: [f32], grid: VaeGrid) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let y = vae_up(mut gpu, w, 1, x, grid, 1152)?
+    let quarter = VaeGrid { width: grid.width * 2, height: grid.height * 2, channels: 1152 }
+    y = vae_up(mut gpu, w, 2, y, quarter, 576)?
+    let half = VaeGrid { width: grid.width * 4, height: grid.height * 4, channels: 576 }
+    vae_up(mut gpu, w, 3, y, half, 288)?
+}
+
+// Large canvases need a second level of tiling: the *stitched* half-size
+// 576-channel map alone would take 18 GiB at 32 MP. Make exact windows on the
+// 1/8 grid after attention. Backpropagating the final 7-pixel radius through
+// each nearest+conv and six residual convolutions gives 10, 12, 13 cells.
+// Ordinary square 2K and 4:1 2K-area images stay in a single window.
+priv const VAE_WINDOW_EDGE: u64 = 320
+
+priv fn vae_render(mut gpu: Gpu, w: Weights, x: [f32], grid: VaeGrid) -> Vec<u8>
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let edge = VAE_WINDOW_EDGE
+    let area = edge * edge
+    let width = grid.width
+    let height = grid.height
+    let wide = std.num.min(width, std.num.min(edge * 2, std.num.max(edge, area / height)))
+    let dx = vae_step(width, wide, 13)
+    let dy = vae_step(height, area / wide, 13)
+    let row = width * grid.channels
+    let output_row = width * 8 * 4
+    let rgba = Vec.filled<u8>(height * 8 * output_row, 0)
+    let top: u64 = 0
+    while top < height {
+        let bottom = std.num.min(height, top + dy)
+        let y0 = top.saturating_sub(13)
+        let y1 = std.num.min(height, bottom + 13)
+        let left: u64 = 0
+        while left < width {
+            let right = std.num.min(width, left + dx)
+            let x0 = left.saturating_sub(13)
+            let x1 = std.num.min(width, right + 13)
+            let tile = VaeGrid { width: x1 - x0, height: y1 - y0, channels: grid.channels }
+            let tile_row = tile.width * grid.channels
+            let packed = if tile.width == width { Vec.new<f32>() } else {
+                let part = Vec.filled<f32>(tile.height * tile_row, 0.0)
+                for r in 0..tile.height {
+                    part.items.copy_from_slice(r * tile_row, x, (y0 + r) * row + x0 * grid.channels, tile_row)
+                }
+                part
+            }
+            let band = if tile.width == width { x[y0 * row..y1 * row] } else { packed.view_of() }
+            let values = vae_expand(mut gpu, w, band, tile)?
+            let count = (right - left) * 8 * 4
+            for r in 0..((bottom - top) * 8) {
+                let src = (((top - y0) * 8 + r) * tile.width + left - x0) * 8 * 4
+                let dst = (top * 8 + r) * output_row + left * 8 * 4
+                vae_store_pixels(mut rgba.slice_mut(dst, dst + count), values.view_of()[src..src + count])?
+            }
+            left = right
+        }
+        top = bottom
+    }
+    rgba
+}
+
 pub fn vae_decode(mut gpu: Gpu, w: Weights, latent: Latent) -> Pixels
     needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     let width = latent.width
@@ -265,10 +328,7 @@ pub fn vae_decode(mut gpu: Gpu, w: Weights, latent: Latent) -> Pixels
         add_bias(mut conv, vae_vector(w, "decoder.conv_in.bias", 1152)?)
         vae_mid(mut gpu, w, "decoder", conv, grid)?
     }
-    let widths: [u64; 4] = [1152, 1152, 576, 288]
-    for i in 0..4 {
-        x = vae_up(mut gpu, w, i, x, grid, widths[i])?
-        grid = VaeGrid { width: grid.width * 2, height: grid.height * 2, channels: widths[i] }
-    }
-    Pixels { width: grid.width, height: grid.height, rgba: vae_pixels(x)? }
+    x = vae_up(mut gpu, w, 0, x, grid, 1152)?
+    let low = VaeGrid { width: width * 2, height: height * 2, channels: 1152 }
+    Pixels { width: width * 16, height: height * 16, rgba: vae_render(mut gpu, w, x, low)? }
 }

@@ -33,7 +33,7 @@ priv fn new_job_folder() -> str needs { std.sys.Fs } fails { Fault } {
     dir
 }
 
-pub fn start_job(executable: str, job: Job) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fault } {
+pub fn start_job(executable: str, job: Job) -> str needs { std.sys.Fs, std.sys.Process } fails { Fault } {
     validate(job)?
     let dir = new_job_folder()?
     store("$dir/request.json", std.json.encode(job))?
@@ -63,7 +63,12 @@ pub fn job_status(folder: str) -> str needs { std.sys.Fs, WorkerHost } {
     if pid == 0 || pid > 2147483647 { return "Error: No render process recorded" }
     let code: i32 = 0
     let done = WorkerHost.reap(pid.to_i32(), mut code, 1)
-    if done == 0 { return fetch_text("$folder/status") ?? "Starting renderer" }
+    if done == 0 {
+        let detail = fetch_text("$folder/status") ?? "Starting renderer"
+        let stage = fetch_text("$folder/stage") ?? ""
+        if stage.is_empty() || detail.starts_with(stage) { return detail }
+        return "$stage · $detail"
+    }
     fetch_text("$folder/result") ?? "Error: Worker exited ($code); see $folder/worker.log"
 }
 

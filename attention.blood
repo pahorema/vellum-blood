@@ -237,6 +237,7 @@ pub fn attention(mut gpu: Gpu, q: [f32], k: [f32], v: [f32], heads: u64, kv_head
     let capacity = 2 * ksize + blocks(std.num.min(m, max_rows), 16) * heads * pitch
     let at: u64 = 0
     while at < m {
+        check_cancel(mut gpu)?
         let first = if limits.is_empty() { n } else { limits[at].to_u64() }
         if first == 0 || first > n { fail .Invalid("Attention bound outside sequence") }
         let causal = !limits.is_empty() && at + 1 < m && limits[at + 1].to_u64() == first + 1

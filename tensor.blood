@@ -50,7 +50,14 @@ pub fn silu_mul(mut gate: [f32], up: [f32]) {
     }
 }
 
-@derive(Copy)
+priv fn check_cancel(mut gpu: Gpu) needs { std.sys.Fs } fails { Fault } {
+    if gpu.cancel_path.is_empty() { return }
+    let now = std.perf.now_ns()
+    if now < gpu.next_poll { return }
+    gpu.next_poll = now + 100000000
+    if std.sys.Fs.exists(gpu.cancel_path) ?? false { fail .Stopped }
+}
+
 priv struct Matrix {
     m: u64
     n: u64
@@ -107,6 +114,7 @@ priv fn project(mut gpu: Gpu, a: [f32], b: [u8], c: [f32], k: u64, n: u64, kind:
 
 pub fn matmul(mut gpu: Gpu, x: [f32], weight: [f32], k: u64) -> Vec<f32>
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    check_cancel(mut gpu)?
     if k == 0 || weight.len() % k != 0 { fail .Invalid("Matrix width mismatch") }
     project(mut gpu, x, [], weight, k, weight.len() / k, 255)?
 }
@@ -119,6 +127,7 @@ priv fn inner_size(shape: [u64]) -> u64 {
 
 pub fn linear_rows(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64, start: u64, count: u64) -> Vec<f32>
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    check_cancel(mut gpu)?
     let shape = w.shape(name)?
     if shape.len() < 2 || inner_size(shape) != k || start > shape[0] || count > shape[0] - start {
         fail .Model("$name does not match the requested $count × $k projection")
@@ -130,6 +139,7 @@ pub fn linear_rows(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64, start:
 
 pub fn linear_map(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64) -> Vec<f32>
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    check_cancel(mut gpu)?
     let shape = w.shape(name)?
     if shape.len() < 2 || inner_size(shape) != k { fail .Model("$name: expected inner dimension $k") }
     project(mut gpu, x, w.raw(name)?, [], k, shape[0], w.kind(name)?)?
@@ -137,6 +147,7 @@ pub fn linear_map(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64) -> Vec<
 
 pub fn convolution(mut gpu: Gpu, w: Weights, name: str, x: [f32], width: u64, height: u64, channels: u64, stride: u64, pad: u64) -> Vec<f32>
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    check_cancel(mut gpu)?
     let shape = w.shape(name)?
     if shape.len() < 2 || channels == 0 || channels % 16 != 0 || shape[0] % 4 != 0 || inner_size(shape) != channels * 9 || x.len() != width * height * channels {
         fail .Model("$name: incompatible 3×3 convolution ($channels input channels)")

@@ -44,6 +44,8 @@ pub struct Gpu {
     priv output: VkSlot = VkSlot {}
     priv packed: VkSlot = VkSlot {}
     priv lost: bool = false
+    priv cancel_path: str = ""
+    priv next_poll: u64 = 0
 }
 
 pub fn Gpu.open() -> Gpu needs { Vk, std.Unsafe } fails { Fault } {
