@@ -1,0 +1,27 @@
+namespace studio
+
+pub fn silu_product(mut gpu: Gpu, gate: [f32], up: [f32]) -> Vec<f32>
+    needs { Vk, std.Unsafe } fails { Fault } {
+    if gate.len() != up.len() { fail .Model("SwiGLU gate and projection sizes differ") }
+    let source = """
+#version 460
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Gate { float x[]; };
+layout(binding=2,std430) readonly buffer Projection { float y[]; };
+layout(binding=3,std430) writeonly buffer Activation { float z[]; };
+layout(push_constant) uniform Params { uint n; };
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i<n) z[i]=x[i]*y[i]/(1.+exp(-x[i]));
+}
+"""
+    let out = Vec.filled<f32>(gate.len(), 0.0)
+    let pos: u64 = 0
+    while pos < gate.len() {
+        let stop = std.num.min(pos + 33554432, gate.len())
+        let n = stop - pos
+        gpu.dispatch("swiglu", source, gate[pos..stop], [], up[pos..stop], mut out.slice_mut(pos, stop), [n.to_u32()], blocks(n, 128), 1, 1)?
+        pos = stop
+    }
+    out
+}
