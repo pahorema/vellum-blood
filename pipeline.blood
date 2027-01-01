@@ -1,0 +1,129 @@
+namespace studio
+
+priv fn prompt_context(mut gpu: Gpu, job: Job, images: [Pixels], negative: bool) -> Context
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let source = if negative { job.negative_embeddings } else { job.embeddings }
+    if !source.is_empty() { return read_context(source, images)? }
+    let w = Weights.open("${job.model}/text_encoder")?
+    defer Weights.close(move w)
+    let prompt = if negative { job.negative } else { job.prompt }
+    encode_prompt(mut gpu, w, "${job.model}/processor/tokenizer.json", prompt, images)?
+}
+
+priv fn encode_images(mut gpu: Gpu, model: str, images: [Pixels]) -> Vec<Latent>
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    if images.is_empty() { return [] }
+    let w = Weights.open("$model/vae")?
+    defer Weights.close(move w)
+    let refs = Vec.with_capacity<Latent>(images.len())
+    for img in images { refs.push(vae_encode(mut gpu, w, img)?) }
+    refs
+}
+
+priv fn decode(mut gpu: Gpu, model: str, z: Latent) -> Pixels
+    needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let w = Weights.open("$model/vae")?
+    defer Weights.close(move w)
+    vae_decode(mut gpu, w, z)?
+}
+
+priv fn record_time(dir: str, stage: str, start: u64) needs { std.sys.Fs } fails { Fault } {
+    let elapsed = std.perf.now_ns() - start
+    let path = "$dir/timings.tsv"
+    let fd = std.sys.Fs.open(path, .Append) catch { std.sys.IoError { .. } => fail .Invalid("Cannot open $path") }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$stage\t$elapsed\n") catch { std.sys.IoError { .. } => fail .Invalid("Cannot append to $path") }
+}
+
+priv fn denoise(mut gpu: Gpu, w: Weights, job: Job, refs: [Latent], ctx: Context, uncond: Option<Context>,
+    mut positive_cache: PrefixCache, mut negative_cache: PrefixCache, mut z: Latent, grid: [f32], dir: str, batch: u64)
+    needs { Vk, Disk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    for i in 0..grid.len() - 1 {
+        let begin = std.perf.now_ns()
+        let label = "Image ${batch + 1}/${job.count} · step ${i + 1}/${grid.len() - 1}"
+        progress(label)?
+        let t = grid[i]
+        let positive = predict(mut gpu, w, ctx, refs, z, t, mut positive_cache, job.cache)?
+        let negative = if uncond is .Some(other) {
+            progress("$label · guidance")?
+            predict(mut gpu, w, other, refs, z, t, mut negative_cache, job.cache)?
+        } else { Vec.new<f32>() }
+        advance(mut z.data, positive, negative, job.cfg.to_f32(), grid[i + 1] - t)?
+        record_time(dir, label, begin)?
+    }
+}
+
+priv fn render(mut gpu: Gpu, job: Job, dir: str) -> str
+    needs { Vk, Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    validate(job)?
+    let start = std.perf.now_ns()
+    let model_path = if job.transformer.is_empty() { "${job.model}/transformer" } else { job.transformer.clone() }
+    // Validate the selected denoiser before spending time in the image and
+    // language towers. Mappings are demand-paged, not private copies.
+    let w = Weights.open(model_path)?
+    defer Weights.close(move w)
+    if !w.has("transformer_blocks.31.attn.to_q.weight") { fail .Model("Not a Qwen-Image-2.1 transformer: $model_path") }
+    let parent = std.path.parent(job.output) ?? ""
+    if !parent.is_empty() { mkdir(parent)? }
+    progress("Loading references")?
+    let images = condition_images(job)?
+    let (width, height) = if job.width > 0 {
+        (job.width, job.height)
+    } else if images.is_empty() {
+        (job.resolution, job.resolution)
+    } else {
+        let last = images.len() - 1
+        (images[last].width, images[last].height)
+    }
+    let grid = schedule(job, width * height / 256)?
+    let use_cfg = job.cfg > 1.0 && (!job.negative.is_empty() || !job.negative_embeddings.is_empty())
+    progress("Encoding prompt")?
+    let ctx = prompt_context(mut gpu, job, images, false)?
+    let uncond: Option<Context> = if use_cfg { .Some(prompt_context(mut gpu, job, images, true)?) } else { .None }
+    record_time(dir, "conditioning", start)?
+    if job.save_embeddings {
+        save_context("${job.output}.prompt.safetensors", ctx)?
+        if uncond is .Some(other) { save_context("${job.output}.negative.safetensors", other)? }
+    }
+    let before_vae = std.perf.now_ns()
+    let refs = encode_images(mut gpu, job.model, images)?
+    record_time(dir, "encode references", before_vae)?
+    let rng = Noise.new(job.seed)
+    let positive_cache = PrefixCache {}
+    defer PrefixCache.close(move positive_cache)
+    let negative_cache = PrefixCache {}
+    defer PrefixCache.close(move negative_cache)
+    let path = ""
+    for batch in 0..job.count {
+        path = output_path(job, batch)
+        let z = if job.latents.is_empty() {
+            Noise.draw(mut rng, width / 16, height / 16)
+        } else { read_latent(job.latents, width / 16, height / 16)? }
+        denoise(mut gpu, w, job, refs, ctx, uncond, mut positive_cache, mut negative_cache, mut z, grid, dir, batch)?
+        let started = std.perf.now_ns()
+        progress("Decoding image ${batch + 1}/${job.count}")?
+        if job.save_latents { save_latent("$path.latents.safetensors", z)? }
+        let result = decode(mut gpu, job.model, z)?
+        progress("Writing $path")?
+        save_pixels(path, result)?
+        record_time(dir, "decode and PNG", started)?
+    }
+    record_time(dir, "total", start)?
+    path
+}
+
+priv fn run_job(dir: str) -> str needs { Vk, Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let .Some(lock) = std.sys.Fs.try_lock_path(".studio/active") catch {
+        std.sys.IoError { .. } => fail .Invalid("Cannot lock the workspace")
+    } else { fail .Invalid("Another render is running in this workspace") }
+    defer std.sys.Fs.Lock.release(move lock)
+    store(".studio/active", dir)?
+    let text = fetch_text("$dir/request.json")?
+    let job = std.json.decode<Job>(text) catch {
+        std.json.Bad { at, expected, .. } => fail .Invalid("Malformed request at $at: expected $expected")
+    }
+    progress("Opening Vulkan compute device")?
+    let gpu = Gpu.open()?
+    defer Gpu.close(move gpu)
+    render(mut gpu, job, dir)?
+}
