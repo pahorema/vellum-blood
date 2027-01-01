@@ -1,0 +1,12 @@
+#!/bin/sh
+# Blood delegates Linux UI compilation and linking to Clang. Leave version
+# probes unchanged and embed the SDK path only during executable linkage.
+for arg do
+    case "$arg" in
+        -c|-E|-S|-M|-MM|-fsyntax-only) exec clang -DUI_LINUX_HAS_WGPU=1 "$@" ;;
+    esac
+done
+case " $* " in
+    *' -o '*) exec clang -Wl,-rpath,"$(dirname "$(dirname "$(readlink -f "$0")")")/build/wgpu/lib" "$@" ;;
+    *) exec clang "$@" ;;
+esac
