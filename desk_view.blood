@@ -1,0 +1,226 @@
+namespace studio
+
+priv fn desk_logo(mut v: ui.View<DeskMsg>) {
+    v.canvas_static("logo", ui.Size { w: 34.0, h: 34.0 }) { mut c =>
+        let a = ui.canvas.Pt.new(0.5, 6.0)
+        let b = ui.canvas.Pt.new(13.0, 6.0)
+        let d = ui.canvas.Pt.new(17.0, 31.0)
+        let e = ui.canvas.Pt.new(33.5, 2.0)
+        let f = ui.canvas.Pt.new(21.0, 7.0)
+        let g = ui.canvas.Pt.new(11.0, 22.0)
+        c.tri(a, b, d, desk_c(DESK_CORAL), desk_c(0xedaaa6), desk_c(0x9861a3), 0)
+        c.tri(b, f, d, desk_c(0xb78ecc), desk_c(0xe9bbfc), desk_c(0x886adc), 0)
+        c.tri(f, e, d, desk_c(0xfde5e7), desk_c(0xe4ccff), desk_c(DESK_ACCENT), 0)
+        c.tri(g, f, d, desk_c(0xb08ce1), desk_c(0xcdabff), desk_c(DESK_ACCENT), 0)
+    }
+}
+
+priv fn desk_header(mut v: ui.View<DeskMsg>, s: DeskState, compact: bool, width: f32) {
+    let style = desk_surface(mut v, DESK_PANEL, 0.0)
+    v.row("header", ui.Box { style, h: desk_fixed(64.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+        desk_logo(mut v)
+        desk_label(mut v, "Vellum", 22.0, ui.FACE_BOLD, DESK_TEXT)
+        if width >= 600.0 {
+            v.spacer("gap", desk_fixed(1.0), desk_fixed(1.0))
+            let rule = desk_surface(mut v, DESK_BORDER, 0.5)
+            v.rect("divider", ui.Box { w: desk_fixed(1.0), h: desk_fixed(21.0), style: rule })
+            desk_label(mut v, "Qwen-Image 2.1", 14.0, ui.FACE_MEDIUM, DESK_SOFT)
+        }
+        v.space()
+        if compact {
+            desk_button(mut v, "tab", if s.canvas { "Show controls" } else { "Show canvas" }, desk_fixed(114.0), 33.0, .Selected, .Flip(.Canvas))
+        } else {
+            if width > 960.0 {
+                let indicator = desk_surface(mut v, if s.folder.is_empty() { DESK_MINT } else { DESK_CORAL }, 4.0)
+                v.rect("light", ui.Box { w: desk_fixed(7.0), h: desk_fixed(7.0), style: indicator })
+                desk_sub(mut v, if s.folder.is_empty() { "Local studio" } else { "Rendering" })
+                v.spacer("gutter", desk_fixed(5.0), desk_fixed(1.0))
+            }
+            let rail = desk_surface(mut v, DESK_INSET, 11.0)
+            v.row("variant", ui.Box { w: desk_fixed(214.0), gap: 4.0, pad: ui.Insets.all(4.0), style: rail }) { mut v =>
+                desk_button(mut v, "standard", "Standard", .Fill, 30.0, if s.form.turbo { .Quiet } else { .Selected }, .Turbo(false))
+                desk_button(mut v, "turbo", "Turbo", .Fill, 30.0, if s.form.turbo { .Selected } else { .Quiet }, .Turbo(true))
+            }
+        }
+    }
+}
+
+priv fn desk_footer(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
+    let busy = !s.folder.is_empty()
+    let style = desk_surface(mut v, DESK_PANEL, 0.0)
+    v.col("run", ui.Box { h: desk_fixed(105.0), gap: 9.0, pad: ui.Insets.xy(20.0, 12.0), style }) { mut v =>
+        if !busy && s.note.is_empty() {
+            v.row("summary", ui.Box { h: desk_fixed(24.0), align: .Center }) { mut v =>
+                let model = if s.form.turbo { "Turbo" } else { "Standard" }
+                let steps = if !s.form.sigmas.trim().is_empty() { "Custom sigmas" } else if s.form.turbo { "8 steps" } else { "${s.form.steps} steps" }
+                desk_sub(mut v, "$model  ·  $steps")
+                v.space()
+                desk_label(mut v, "Ctrl + Enter", 11.0, ui.FACE_MONO, DESK_SOFT)
+            }
+        } else {
+            let max_chars = std.num.max(12.0, (width - 100.0) / 7.3).to_u64()
+            let short = if busy { desk_ellipsis(s.progress, max_chars) } else { desk_ellipsis(s.note, max_chars) }
+            let ink = if s.bad { DESK_CORAL } else if busy { DESK_ACCENT } else { DESK_MINT }
+            let label = if busy { "${desk_elapsed(s.elapsed)}   $short" } else { short.clone() }
+            let status = v.style(ui.Style {
+                color: .Some(desk_c(ink)), font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Left), text_align: .Some(.Left)
+                bg: .Some(desk_c(DESK_PANEL)), hover_bg: .Some(desk_c(DESK_RAISED)), radius: 5.0
+            })
+            v.button_box("detail", label, .Fill, desk_fixed(24.0), status, .Detail)
+            v.describe_live_polite()
+        }
+        if busy {
+            desk_button(mut v, "stop", if s.stopping { "Cancelling…" } else { "Cancel generation" }, .Fill, 46.0, .Danger, .Stop)
+        } else {
+            let title = if s.form.count == "1" { "Generate image" } else { "Generate batch" }
+            desk_button(mut v, "generate", title, .Fill, 46.0, .Accent, .Generate)
+        }
+    }
+}
+
+priv fn desk_sidebar(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
+    let style = desk_surface(mut v, DESK_PANEL, 0.0)
+    v.col("sidebar", ui.Box { w: desk_fixed(width), h: .Fill, style }) { mut v =>
+        v.row("tabs", ui.Box { h: desk_fixed(56.0), align: .Center, gap: 3.0, pad: ui.Insets.xy(15.0, 0.0) }) { mut v =>
+            let tabs: [DeskTab; 4] = [.Compose, .Sampling, .Models, .History]
+            let labels: [str; 4] = ["Compose", "Sampling", "Models", "History"]
+            for i in 0..4 {
+                let tone = if s.tab == tabs[i] { DeskTone.Selected } else { DeskTone.Quiet }
+                desk_button(mut v, labels[i], labels[i], .Fill, 32.0, tone, .Tab(tabs[i]))
+            }
+        }
+        let key = match s.tab {
+            .Compose => "compose"
+            .Sampling => "sampling"
+            .Models => "models"
+            .History => "history-${s.history_page}"
+        }
+        v.scroll(key, ui.Box { h: .Fill, gap: 17.0, pad: ui.Insets.xy(20.0, 13.0) }) { mut v =>
+            match s.tab {
+                .Compose => desk_compose(mut v, s, width - 40.0)
+                .Sampling => desk_sampling(mut v, s.form)
+                .Models => desk_models(mut v, s)
+                .History => desk_history(mut v, s)
+            }
+        }
+        desk_rule(mut v, "footer-line")
+        desk_footer(mut v, s, width)
+    }
+}
+
+priv fn desk_browser(mut v: ui.View<DeskMsg>, b: DeskBrowser, width: f32) {
+    v.row("title", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+        desk_title(mut v, desk_browser_title(b.purpose))
+        v.space()
+        desk_action(mut v, "close", "Close", 57.0, .Dismiss)
+    }
+    v.row("nav", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        desk_action(mut v, "up", "Up", 39.0, .Parent)
+        desk_action(mut v, "home", "Home", 56.0, .Home)
+        if width >= 480.0 { desk_action(mut v, "project", "Project", 65.0, .Open(".")) }
+        desk_field(mut v, "folder", "Path", b.address, .Folder)
+        desk_action(mut v, "go", "Go", 39.0, .Go)
+    }
+    v.row("filter", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+        desk_field(mut v, "search", "Filter by name", b.search, .Search)
+        desk_button(mut v, "hidden", "Hidden files", desk_fixed(93.0), 30.0, desk_on(b.hidden), .Flip(.Hidden))
+    }
+    if !b.error.is_empty() { desk_copy(mut v, "error", desk_ellipsis(b.error, 120), DESK_CORAL) }
+    let list = desk_surface(mut v, DESK_INSET, 10.0)
+    let indices: Vec<u64> = []
+    let start = b.page * 32
+    let total: u64 = 0
+    for i in 0..b.items.len() {
+        if !desk_matches(b, b.items[i]) { continue }
+        if total >= start && total < start + 32 { indices.push(i) }
+        total += 1
+    }
+    v.scroll("files-${b.dir}-${b.page}", ui.Box { h: .Fill, gap: 3.0, pad: ui.Insets.all(6.0), style: list }) { mut v =>
+        if total == 0 { desk_copy(mut v, "empty", "No matching files here.", DESK_SOFT) }
+        for i in indices {
+            let file: view std.sys.DirEntry = b.items[i]
+            let style = v.style(ui.Style { hover_bg: .Some(desk_c(DESK_RAISED)), radius: 6.0 })
+            v.row_ix(i, ui.Box { h: desk_fixed(33.0), pad: ui.Insets.xy(8.0, 0.0), align: .Center, gap: 12.0, style }) { mut v =>
+                v.on_click(.Choose(std.path.join(b.dir, file.name)))
+                v.describe_label(file.name)
+                let tag = if file.kind == .Dir { "DIR " } else if file.kind == .Symlink { "LINK" } else { "FILE" }
+                desk_label(mut v, tag, 11.0, ui.FACE_MONO, if file.kind == .Dir { DESK_ACCENT } else { DESK_SOFT })
+                desk_label(mut v, desk_ellipsis(file.name, std.num.max(10.0, (width - 133.0) / 7.7).to_u64()), 13.0, ui.FACE_REGULAR, DESK_TEXT)
+            }
+        }
+    }
+    v.row("pager", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        desk_sub(mut v, "$total items")
+        if b.page > 0 { desk_action(mut v, "prev", "Prev", 48.0, .Page(b.page - 1)) }
+        if start + 32 < total { desk_action(mut v, "next", "Next", 48.0, .Page(b.page + 1)) }
+        v.space()
+        if b.purpose is .Model | .Checkpoint | .Folder {
+            desk_button(mut v, "folder", "Use folder", desk_fixed(98.0), 33.0, .Accent, .UseFolder)
+        }
+    }
+}
+
+priv fn desk_dialog(mut v: ui.View<DeskMsg>, s: DeskState, w: f32, h: f32) {
+    let backdrop = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x080911, 0.8)), overlay: true })
+    v.col("dialog", ui.Box { h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.describe_dialog()
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        let wide = s.modal == .Files
+        let width = std.num.min(w - 32.0, if wide { 690.0 } else { 500.0 })
+        let height = std.num.min(h - 40.0, if wide { 620.0 } else { 242.0 })
+        let panel = v.style(ui.Style { bg: .Some(desk_c(DESK_PANEL)), radius: 16.0, border_w: 1.0, border: .Some(desk_c(DESK_BORDER)) })
+        v.col("sheet", ui.Box { w: desk_fixed(width), h: desk_fixed(height), gap: 12.0, pad: ui.Insets.all(20.0), style: panel }) { mut v =>
+            if wide { desk_browser(mut v, s.browser, width) }
+            else {
+                let (title, body) = match s.modal {
+                    .Exit => ("Stop rendering and quit?", "The current image will not finish. You can also keep Vellum open and let it render.")
+                    .Overwrite => ("Replace existing output?", "One or more PNGs already exist for ${s.form.output}. Replacing them will also change earlier history entries pointing to those files.")
+                    _ => if s.folder.is_empty() { ("Render details", s.note.clone()) } else { ("Rendering · ${desk_elapsed(s.elapsed)}", "${s.progress}\n\nLog: ${s.folder}/worker.log") }
+                }
+                desk_title(mut v, title)
+                v.scroll("message", ui.Box { h: .Fill }) { mut v => desk_copy(mut v, "body", body, DESK_TEXT) }
+                v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                    desk_pill(mut v, "back", if s.modal == .Detail { "Close" } else { "Go back" }, false, .Dismiss)
+                    if s.modal == .Exit { desk_button(mut v, "quit", "Stop and quit", .Fill, 30.0, .Danger, .StopAndClose) }
+                    if s.modal == .Overwrite { desk_button(mut v, "replace", "Replace", .Fill, 30.0, .Danger, .Replace) }
+                }
+            }
+        }
+    }
+}
+
+priv fn desk_view(s: DeskState, mut v: ui.View<DeskMsg>) {
+    let w = v.width()
+    let h = v.height()
+    let compact = w < 820.0
+    let panel_width = if compact { w } else { std.num.clamp(w * 0.335, 388.0, 452.0) }
+    let style = desk_surface(mut v, DESK_BG, 0.0)
+    v.stack("studio", ui.Box { h: .Fill, style }) { mut v =>
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            desk_header(mut v, s, compact, w)
+            desk_rule(mut v, "line")
+            if compact {
+                if s.canvas {
+                    desk_stage(mut v, s, w, h - 170.0)
+                    desk_footer(mut v, s, w)
+                } else { desk_sidebar(mut v, s, panel_width) }
+            } else {
+                v.row("workspace", ui.Box { h: .Fill }) { mut v =>
+                    desk_sidebar(mut v, s, panel_width)
+                    desk_stage(mut v, s, w - panel_width, h - 65.0)
+                }
+            }
+        }
+        if s.modal != .None { desk_dialog(mut v, s, w, h) }
+    }
+    if s.modal == .None {
+        v.key(.Enter, ui.Mods { ctrl: true }, .Generate)
+        v.key(.Char('o'), ui.Mods { ctrl: true }, .Pick(.Reference))
+        v.key(.F(11), ui.Mods {}, .Fullscreen)
+        if s.markup && s.screen == .Reference {
+            v.key(.Char('z'), ui.Mods { ctrl: true }, .Undo(false))
+            v.key(.Char('z'), ui.Mods { ctrl: true, shift: true }, .Undo(true))
+            v.key(.Escape, ui.Mods {}, .Flip(.Markup))
+        }
+    }
+}

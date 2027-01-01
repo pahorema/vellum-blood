@@ -1,0 +1,113 @@
+namespace studio
+
+// Original, deterministic letterpress landscape for the empty light table. This is
+// deliberately separate from output history, and never an input to a generation.
+@derive(Copy)
+priv struct DeskTint { r: f32, g: f32, b: f32 }
+
+priv fn desk_mix(a: DeskTint, b: DeskTint, t: f32) -> DeskTint {
+    DeskTint { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t }
+}
+
+@overflow(wrap)
+priv fn desk_noise(mut seed: u32) -> f32 {
+    seed = seed * 1664525 + 1013904223
+    (seed >> 8).to_f32() / 16777216.0
+}
+
+priv fn desk_channel(v: f32) -> u8 { std.num.clamp(v, 0.0, 255.0).to_u8() }
+
+priv fn desk_terrain(x: f32, layer: f32) -> f32 {
+    let t = x + layer * 0.138
+    let ridges = 0.041 * std.f32.sin(17.0 * t) + 0.027 * std.f32.sin(31.0 * t)
+        + 0.015 * std.f32.sin(45.0 * t) + 0.006 * std.f32.sin(103.0 * t)
+        + 0.003 * std.f32.sin(198.0 * t) + 0.002 * std.f32.sin(307.0 * t)
+    let d = (x - 0.57).abs()
+    0.51 + layer * 0.063 - d * (0.32 + layer * 0.045) + ridges
+}
+
+priv fn desk_print(w: u64, h: u64) -> Pixels {
+    let p = Pixels { width: w, height: h, rgba: Vec.filled<u8>(w * h * 4, 255) }
+    let seed: u32 = 84452
+    let violet = DeskTint { r: 75.0, g: 79.0, b: 154.0 }
+    let coral = DeskTint { r: 255.0, g: 153.0, b: 132.0 }
+    let sand = DeskTint { r: 255.0, g: 212.0, b: 151.0 }
+    let sun = DeskTint { r: 255.0, g: 237.0, b: 188.0 }
+    let far = DeskTint { r: 195.0, g: 98.0, b: 122.0 }
+    let mauve = DeskTint { r: 127.0, g: 79.0, b: 131.0 }
+    let blue = DeskTint { r: 68.0, g: 60.0, b: 110.0 }
+    let dusk = DeskTint { r: 36.0, g: 45.0, b: 85.0 }
+    let pine = DeskTint { r: 17.0, g: 31.0, b: 59.0 }
+    let levels: Vec<[f32; 5]> = []
+    let bank: Vec<f32> = []
+    let trees: Vec<f32> = []
+    for i in 0..w {
+        let x = i.to_f32() / w.to_f32()
+        let ridge: [f32; 5] = [0.0; 5]
+        for k in 0..5 { ridge[k] = desk_terrain(x, k.to_f32()) + 0.006 * desk_noise(mut seed) }
+        levels.push(ridge)
+        let shore = 1.14 - 1.3 * (x - 0.57).abs() + 0.015 * std.f32.sin(31.0 * x)
+        bank.push(shore)
+        trees.push(shore - 0.026 * desk_noise(mut seed))
+    }
+    // Triangular, serrated firs cut through the closer ridges.
+    for _i in 0..w / 4 {
+        let x = (desk_noise(mut seed) * w.to_f32()).to_u64()
+        let scale = (0.075 + 0.36 * (0.57 - x.to_f32() / w.to_f32()).abs()) * desk_noise(mut seed)
+        let half = 1 + (scale * h.to_f32() * 0.1).to_u64()
+        for k in (x - std.num.min(half, x))..std.num.min(w, x + half + 1) {
+            let frac = (x.to_f32() - k.to_f32()).abs() / half.to_f32()
+            trees[k] = std.num.min(trees[k], bank[x] - scale * (1.0 - frac * (0.86 + 0.3 * desk_noise(mut seed))))
+        }
+    }
+    let aspect = w.to_f32() / h.to_f32()
+    for j in 0..h {
+        let y = j.to_f32() / h.to_f32()
+        let water = y >= 0.696
+        let t = if water { 1.392 - y } else { y }
+        let sky = if t < 0.33 { desk_mix(violet, coral, t / 0.33) } else { desk_mix(coral, sand, (t - 0.33) / 0.37) }
+        let ripple = (desk_noise(mut seed) - 0.5) * 0.09
+        let shine = desk_noise(mut seed)
+        let drift: f32 = 0.0
+        for i in 0..w {
+            if i % 17 == 0 { drift = desk_noise(mut seed) }
+            let x = i.to_f32() / w.to_f32()
+            let z = if water { t + ripple + 0.035 * drift } else { t }
+            let edge = levels[i]
+            let dx = (x - 0.578) * aspect
+            let dy = z - 0.36
+            let color = if y > trees[i] { pine }
+            else if z > edge[4] { desk_mix(pine, dusk, 0.38) }
+            else if z > edge[3] { dusk }
+            else if z > edge[2] { blue }
+            else if z > edge[1] { mauve }
+            else if z > edge[0] { far }
+            else if dx * dx + dy * dy < 0.031 { sun }
+            else { sky }
+            if water && y <= trees[i] {
+                let fog = 0.33 + 0.45 * (y - 0.696) + 0.1 * drift
+                color = desk_mix(color, blue, fog)
+                let glow = std.num.max(0.0, 1.0 - (dx + ripple).abs() * 3.2)
+                color = desk_mix(color, coral, glow * 0.72)
+                if glow > 0.51 + 0.53 * drift && shine > 0.4 { color = desk_mix(color, sun, shine * glow) }
+            }
+            let grain = (desk_noise(mut seed) - 0.5) * 14.0
+            let k = 4 * (j * w + i)
+            p.rgba[k] = desk_channel(color.r + grain)
+            p.rgba[k + 1] = desk_channel(color.g + grain)
+            p.rgba[k + 2] = desk_channel(color.b + grain)
+        }
+    }
+    move p
+}
+
+priv fn desk_checker() -> Pixels {
+    let p = Pixels { width: 512, height: 512, rgba: Vec.filled<u8>(512 * 512 * 4, 255) }
+    for i in 0..512 * 512 {
+        let shade: u8 = if (i / 8192 + i / 16) % 2 == 0 { 53 } else { 72 }
+        p.rgba[4 * i] = shade
+        p.rgba[4 * i + 1] = shade + 2
+        p.rgba[4 * i + 2] = shade + 6
+    }
+    move p
+}
