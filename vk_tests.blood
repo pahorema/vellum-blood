@@ -1,0 +1,177 @@
+namespace studio
+
+priv fn vk_test_scale() -> str {
+    """
+    #version 460
+    #extension GL_EXT_shader_8bit_storage : require
+    #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+    #extension GL_EXT_scalar_block_layout : require
+    layout(local_size_x=32) in;
+    layout(set=0, binding=0, scalar) readonly buffer A { float a[]; };
+    layout(set=0, binding=1, scalar) readonly buffer B { uint8_t b[]; };
+    layout(set=0, binding=2, scalar) readonly buffer C { float c[]; };
+    layout(set=0, binding=3, scalar) writeonly buffer D { float d[]; };
+    layout(push_constant) uniform Params { uint bias; } p;
+    void main() {
+        uint row = gl_WorkGroupID.z * gl_NumWorkGroups.y + gl_WorkGroupID.y;
+        uint i = row * gl_NumWorkGroups.x * 32 + gl_GlobalInvocationID.x;
+        if (i < d.length()) d[i] = a[i] * float(b[i]) + c[0] + float(p.bias + b.length());
+    }
+    """
+}
+
+test "vk byte dispatch rebinds resized buffers and preserves exact ranges" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.Host } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let source = vk_test_scale()
+            let counts: [u64; 3] = [137, 16501, 71]
+            for count in counts {
+                let a = Vec.filled<f32>(count, -2.0)
+                let b = Vec.filled<u8>(count, 7)
+                let c: Vec<f32> = [0.25]
+                let out = Vec.filled<f32>(count, -1.0)
+                let params: Vec<u32> = [6]
+                gpu.dispatch("scale", source, a, b, c, mut out, params, (count + 127) / 128, 2, 2)?
+                for value in out { assert value == count.to_f32() - 7.75 }
+                source = ""
+            }
+        }
+    }
+}
+
+priv fn vk_test_matmul() -> str {
+    """
+    #version 460
+    #extension GL_KHR_cooperative_matrix : require
+    #extension GL_KHR_memory_scope_semantics : require
+    #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+    #extension GL_EXT_bfloat16 : require
+    #pragma use_vulkan_memory_model
+    layout(local_size_x=32) in;
+    layout(binding=0, std430) readonly buffer A { float a[]; };
+    layout(binding=1, std430) readonly buffer B { float b[]; };
+    layout(binding=2, std430) readonly buffer C { float c[]; };
+    layout(binding=3, std430) writeonly buffer D { float d[]; };
+    shared SCALAR left[256];
+    shared SCALAR right[256];
+    void main() {
+        for (uint i = gl_LocalInvocationIndex; i < 256; i += 32) {
+            left[i] = SCALAR(a[i]);
+            right[i] = SCALAR(b[i]);
+        }
+        barrier();
+        coopmat<SCALAR, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+        coopmat<SCALAR, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mc;
+        coopMatLoad(ma, left, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mb, right, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mc, c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        mc = coopMatMulAdd(ma, mb, mc);
+        coopMatStore(mc, d, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    """
+}
+
+test "vk FP16 and BF16 subgroup matrices compute A times B transpose plus C" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.Host } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let a = Vec.filled<f32>(256, 0.0)
+            let b = Vec.filled<f32>(256, 0.0)
+            let c = Vec.filled<f32>(256, 1.5)
+            for i in 0..256 {
+                a[i] = (i % 7).to_f32() - 3.0
+                b[i] = (i % 5).to_f32() - 2.0
+            }
+            let formats: Vec<str> = ["float16_t", "bfloat16_t"]
+            for format in formats {
+                let out = Vec.filled<f32>(256, 0.0)
+                let shader = vk_test_matmul().replace("SCALAR", format)
+                gpu.flash(format, shader, a, b, c, mut out, [], 1, 1, 1)?
+                for i in 0..256 {
+                    let expected: f32 = 1.5
+                    for j in 0..16 { expected += a[(i / 16) * 16 + j] * b[(i % 16) * 16 + j] }
+                    assert out[i] == expected
+                }
+            }
+        }
+    }
+}
+
+test "vk packed dispatch consumes device-side FP16 scratch and shares constants" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.Host } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let prepare = """
+            #version 460
+            #extension GL_EXT_shader_8bit_storage : require
+            #extension GL_EXT_shader_16bit_storage : require
+            #extension GL_EXT_shader_explicit_arithmetic_types : require
+            layout(local_size_x=32) in;
+            layout(binding=1, std430) readonly buffer B { uint8_t b[]; };
+            layout(binding=3, std430) writeonly buffer D { float16_t d[]; };
+            layout(push_constant) uniform Params { uint bias; } p;
+            void main() {
+                uint i = gl_GlobalInvocationID.x;
+                if (i < b.length()) d[i] = float16_t(float(b[i]) * 0.5 + float(p.bias));
+            }
+            """
+            let shader = """
+            #version 460
+            #extension GL_EXT_shader_16bit_storage : require
+            #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+            layout(local_size_x=64) in;
+            layout(binding=0, std430) readonly buffer A { float a[]; };
+            layout(binding=1, std430) readonly buffer B { float16_t b[]; };
+            layout(binding=2, std430) readonly buffer C { float c[]; };
+            layout(binding=3, std430) writeonly buffer D { float d[]; };
+            layout(push_constant) uniform Params { uint bias; } p;
+            void main() {
+                uint i = gl_GlobalInvocationID.x;
+                if (i < d.length()) d[i] = a[i] * float(b[i]) + c[i] - float(p.bias);
+            }
+            """
+            let a = Vec.filled<f32>(113, 2.0)
+            let b = Vec.filled<u8>(113, 0)
+            let c = Vec.filled<f32>(113, 0.75)
+            let out = Vec.filled<f32>(113, 0.0)
+            let params: Vec<u32> = [5]
+            for offset in 0..2 {
+                for i in 0..113 { b[i] = (i + offset).to_u8() }
+                gpu.packed("consume", shader, a, b, c, mut out, params, 2, 1, 1, "prepare", prepare, 226, 4)?
+                for i in 0..113 { assert out[i] == (i + offset).to_f32() + 5.75 }
+            }
+        }
+    }
+}
+
+priv fn vk_diagnostic(result: Result<(), Fault>) -> str {
+    if result is .Err(.Device(message)) { return message.clone() }
+    ""
+}
+
+test "vk compilation and limits errors leave the GPU usable" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.Host } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let out: Vec<f32> = [0.0]
+            let bad = try gpu.dispatch("recover", "#version 460\ninvalid GLSL", [], [], [], mut out, [], 1, 1, 1)
+            assert vk_diagnostic(bad).contains("studio.comp")
+            let constants = Vec.filled<u32>(33, 0)
+            let pushes = try gpu.dispatch("recover", "", [], [], [], mut out, constants, 1, 1, 1)
+            assert vk_diagnostic(pushes).contains("128 bytes")
+            let grid = try gpu.dispatch("recover", "", [], [], [], mut out, [], 1, 1, std.u64.MAX)
+            assert vk_diagnostic(grid).contains("workgroup count")
+            let size = try gpu.packed("recover", "", [], [], [], mut out, [], 1, 1, 1, "prepare", "", std.u64.MAX, 1)
+            assert vk_diagnostic(size).contains("storage buffer")
+            let source = "#version 460\nlayout(local_size_x=1) in; layout(binding=3) buffer D { float d; }; void main() { d = 42.0; }"
+            gpu.dispatch("recover", source, [], [], [], mut out, [], 1, 1, 1)?
+            assert out[0] == 42.0
+        }
+    }
+}
