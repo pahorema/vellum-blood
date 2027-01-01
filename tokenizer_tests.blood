@@ -1,0 +1,96 @@
+namespace studio
+
+priv fn token_test_text(points: [u32]) -> str {
+    let text = ""
+    for code in points { text.push_scalar(code) }
+    text
+}
+
+test "tokenizer NFC sorts marks stably and respects composition exclusions and blocking" {
+    let units: Vec<TokenScalar> = []
+    let out = ""
+    token_nfc(token_test_text([0x42, 0x307, 0x323]), mut units, mut out)
+    assert out == token_test_text([0x1e04, 0x307])
+    token_nfc(token_test_text([0x301, 0x31b, 0x300, 0x323]), mut units, mut out)
+    assert out == token_test_text([0x31b, 0x323, 0x301, 0x300])
+    token_nfc(token_test_text([0x958, 0x212b, 0x344]), mut units, mut out)
+    assert out == token_test_text([0x915, 0x93c, 0xc5, 0x308, 0x301])
+    token_nfc(token_test_text([0x1f71, 0x345, 0x1100, 0x1161, 0x11a8, 0xac00, 0x11a8]), mut units, mut out)
+    assert out == "ᾴ각각"
+    let blocked = token_test_text([0x41, 0x305, 0x301])
+    token_nfc(blocked, mut units, mut out)
+    assert out == blocked
+}
+
+test "tokenizer rejects missing or invalid processor data" {
+    provide { std.sys.MemFs } {
+        let missing = try tokenize("missing", "cat", [])
+        assert missing.is_err()
+        std.sys.write_text("invalid", "{\"model\":[]}")?
+        let invalid = try tokenize("invalid", "cat", [])
+        assert invalid.is_err()
+    }
+}
+
+// Golden IDs from Hugging Face tokenizers 0.23.3 on the two published
+// tokenizer.json files. Include all chat control tokens, not just prompt text.
+priv fn token_expect(m: TokenModel, prompt: str, slots: [u64], body: [u64]) needs { std.r#test.Asserts } fails { Fault } {
+    let result = token_prompt(m, prompt, slots)?
+    let expected: Vec<u64> = [151644, 8948, 198, 1092, 30782, 408, 323, 23643, 279, 3897, 9934, 13, 151645, 198, 151644, 872]
+    for id in body { expected.push(id) }
+    let suffix: Vec<u64> = [151645, 198, 151644, 77091, 198]
+    for id in suffix { expected.push(id) }
+    assert result.drop_count == 14
+    assert result.ids == expected
+}
+
+@tag("models")
+test "tokenizer reproduces multilingual typography, whitespace, contractions and added tokens" {
+    provide { std.sys.Host } {
+        let m = token_load("weights/Qwen-Image-2.1/processor/tokenizer.json")?
+        token_expect(m, "“Café №2” — 東京・上海", [], [198, 2073, 34, 2577, 963, 96890, 17, 854, 1959, 60596, 109, 46553, 9274, 100633])?
+        token_expect(m, "مرحبا! नमस्ते 세계", [], [198, 124122, 29825, 124671, 0, 14925, 101, 87244, 78368, 30484, 97, 34370, 133196])?
+        token_expect(m, "Café ≠ Å 한글", [], [198, 34, 2577, 963, 94304, 79252, 61298, 83291])?
+        token_expect(m, token_test_text([0x1f469, 0x1f3fd, 0x200d, 0x1f3a8]), [], [198, 145233, 145375, 378, 235, 146818])?
+        token_expect(m, "  I'VE said: “don’t”\t\t 25Ⅻ٣４5!\r\n\n   ", [], [198, 220, 358, 6, 4491, 1053, 25, 1036, 15007, 1405, 854, 298, 220, 17, 20, 70467, 104, 149, 96, 45602, 20, 0, 80823, 262])?
+        token_expect(m, "T'savant!\r\n\t   A12345...  ", [], [198, 51, 594, 402, 517, 45626, 8689, 362, 16, 17, 18, 19, 20, 1112, 256])?
+        token_expect(m, " \n\t    å", [], [26809, 2760, 13076])?
+        token_expect(m, "", [], [198, 220])?
+        token_expect(m, "<think>Identity</think><|im_end|><|fim_prefix|><tool_call>", [], [198, 151667, 18558, 151668, 151645, 151659, 151657])?
+        token_expect(m, "<|image_pad|><|vision_start|></tool_response><|endoftext|>", [], [198, 151655, 151652, 151666, 151643])?
+        let symbols = "ﬁ $$99% & <>&\\\\ ™ "
+        symbols.push_scalar(0)
+        symbols.push(" ──…")
+        token_expect(m, symbols, [], [198, 144300, 400, 24, 24, 4, 609, 366, 5789, 3422, 28653, 95, 220, 188, 22612, 222, 14555, 1940])?
+        let repeated = "a".repeat(47)
+        repeated.push("xyz")
+        repeated.push("b".repeat(37))
+        token_expect(m, repeated, [], [198, 69440, 69440, 69440, 69440, 69440, 28458, 5305, 13773, 89, 87609, 87609, 87609, 87609, 87609, 87609, 87609, 87609, 6066, 53151])?
+    }
+}
+
+@tag("models")
+test "tokenizer reproduces Turbo identity and reference templates through image ten" {
+    provide { std.sys.Host } {
+        let m = token_load("weights/Qwen-Image-2.1-Turbo/processor/tokenizer.json")?
+        token_expect(m, "Keep her identity, replace the coat.", [3], [
+            198, 27, 1805, 16, 29, 151652, 151655, 151655, 151655, 151653,
+            19434, 1059, 9569, 11, 8290, 279, 22875, 13,
+        ])?
+        token_expect(m, "把图1的人放到图2。", [1, 2], [
+            198, 27, 1805, 16, 29, 151652, 151655, 151653, 366, 1805, 17, 29, 151652, 151655, 151655, 151653,
+            99360, 28029, 16, 100623, 107974, 28029, 17, 1773,
+        ])?
+        token_expect(m, "Logo", [1, 1, 1, 1, 1, 1, 1, 1, 1, 1], [
+            198, 27, 1805, 16, 29, 151652, 151655, 151653, 366, 1805, 17, 29, 151652, 151655, 151653,
+            366, 1805, 18, 29, 151652, 151655, 151653, 366, 1805, 19, 29, 151652, 151655, 151653,
+            366, 1805, 20, 29, 151652, 151655, 151653, 366, 1805, 21, 29, 151652, 151655, 151653,
+            366, 1805, 22, 29, 151652, 151655, 151653, 366, 1805, 23, 29, 151652, 151655, 151653,
+            366, 1805, 24, 29, 151652, 151655, 151653, 366, 1805, 16, 15, 29, 151652, 151655, 151653, 27583,
+        ])?
+        let too_many = try token_prompt(m, "Logo", [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+        let empty_image = try token_prompt(m, "Logo", [0])
+        let overflow = try token_prompt(m, "Logo", [1, std.u64.MAX])
+        assert too_many.is_err() && empty_image.is_err() && overflow.is_err()
+    }
+}
