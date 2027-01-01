@@ -1,0 +1,7 @@
+/weights/
+/outputs/
+/.blood/
+/.studio/
+/build/
+/qwen-blood
+*.part
