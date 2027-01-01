@@ -1,0 +1,93 @@
+namespace studio
+
+pub extern service WorkerHost {
+    fn reap(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid"
+}
+
+priv fn mkdir(path: str) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { kind, .. } => fail .Invalid("Cannot create $path: ${kind.message()}")
+    }
+}
+
+priv fn store(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail .Invalid("Cannot write $path: ${kind.message()}")
+    }
+}
+
+priv fn fetch_text(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail .Invalid("Cannot read $path: ${kind.message()}")
+        std.Malformed {} => fail .Invalid("Invalid UTF-8 in $path")
+    }
+}
+
+priv fn new_job_folder() -> str needs { std.sys.Fs } fails { Fault } {
+    mkdir(".studio")?
+    let (pid, nonce) = std.sys.Fs.temp_seed("render")
+    let dir = ".studio/$pid-$nonce"
+    std.sys.Fs.create_dir(dir) catch {
+        std.sys.IoError { kind, .. } => fail .Invalid("Cannot create $dir: ${kind.message()}")
+    }
+    dir
+}
+
+pub fn start_job(executable: str, job: Job) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fault } {
+    validate(job)?
+    let dir = new_job_folder()?
+    store("$dir/request.json", std.json.encode(job))?
+    let cmd = std.sys.command(executable)
+    cmd.args = ["--worker", dir.clone()]
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: "$dir/worker.log" }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true, detached: true
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { kind, .. } => fail .Invalid("Cannot launch renderer: ${kind.message()}")
+    }
+    let pid = std.sys.IoChild.detach(move child).unwrap_or_else { move err =>
+        let std.sys.IoDetachError { child: running, .. } = move err
+        std.sys.IoChild.abort(move running)
+        0
+    }
+    if pid == 0 { fail .Invalid("Could not detach the render worker") }
+    store("$dir/pid", "$pid")?
+    dir
+}
+
+// Do not return a terminal UI state until the worker has been reaped. This
+// catches driver faults and OOM kills as well as errors from the pipeline.
+pub fn job_status(folder: str) -> str needs { std.sys.Fs, WorkerHost } {
+    let pid = std.num.parse_u64(fetch_text("$folder/pid") ?? "") ?? 0
+    if pid == 0 || pid > 2147483647 { return "Error: No render process recorded" }
+    let code: i32 = 0
+    let done = WorkerHost.reap(pid.to_i32(), mut code, 1)
+    if done == 0 { return fetch_text("$folder/status") ?? "Starting renderer" }
+    fetch_text("$folder/result") ?? "Error: Worker exited ($code); see $folder/worker.log"
+}
+
+pub fn cancel_job(folder: str) needs { std.sys.Fs } {
+    store("$folder/cancel", "cancel") ?? ()
+}
+
+// Exactly one active GPU job per project, guarded by a non-blocking file
+// lock held for the render lifetime. No mutable global or cross-thread UI state.
+pub fn progress(text: str) needs { std.sys.Fs } fails { Fault } {
+    let dir = fetch_text(".studio/active")?
+    if std.sys.Fs.exists("$dir/cancel") ?? false { fail .Stopped }
+    store("$dir/status", text)?
+}
+
+pub fn output_path(job: Job, index: u64) -> str {
+    if index == 0 { return job.output.clone() }
+    let stem = job.output[..job.output.len() - 4]
+    "${stem}-${index + 1}.png"
+}
+
+priv fn describe(err: Fault) -> str {
+    match err {
+        .Invalid(reason) | .Model(reason) | .Device(reason) => reason.clone()
+        .Stopped => "Cancelled"
+    }
+}
