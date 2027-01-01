@@ -3,9 +3,10 @@ namespace studio
 // Every invocation packs one lane of a 16x16 matrix. Pack once per projection
 // instead of expanding a quant group again for each output tile. Accumulators
 // stay FP32. Borealis's float -> bfloat cast truncates, so round here.
-priv fn pack_program(kind: u64, norm_silu: bool) -> str {
+priv fn pack_program(kind: u64, norm_silu: bool, swiglu: bool) -> str {
     let source = "#version 460\n"
     if norm_silu { source.push("#define NORM_SILU\n") }
+    if swiglu { source.push("#define SWIGLU\n") }
     source.push("""
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
@@ -17,6 +18,13 @@ layout(binding=2,std430) readonly buffer Affine { vec4 factors[]; };
 #else
 layout(binding=0,std430) readonly buffer Input { float a[]; };
 layout(binding=2,std430) readonly buffer FloatWeights { float explicit_w[]; };
+float activation(uint i) {
+#ifdef SWIGLU
+    return a[i]*explicit_w[i]/(1.+exp(-a[i]));
+#else
+    return a[i];
+#endif
+}
 #endif
 layout(local_size_x=128) in;
 layout(binding=1,std430) readonly buffer Raw { uint8_t bytes[]; };
@@ -81,8 +89,8 @@ void main() {
             uint y=(id>>5)/tiles*16u+row;
             uint x=(id>>5)%tiles*16u+(lane&1u)*8u+((lane>>3)&1u);
             uint lo=min(y,M-1u)*K+x, hi=min(y+1u,M-1u)*K+x;
-            words=uvec4(pair(a[lo],a[lo+2]),pair(a[lo+4],a[lo+6]),
-                        pair(a[hi],a[hi+2]),pair(a[hi+4],a[hi+6]));
+            words=uvec4(pair(activation(lo),activation(lo+2)),pair(activation(lo+4),activation(lo+6)),
+                        pair(activation(hi),activation(hi+2)),pair(activation(hi+4),activation(hi+6)));
         }
     } else
 #endif

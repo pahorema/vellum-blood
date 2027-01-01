@@ -90,6 +90,23 @@ test "implicit OIHW convolution includes padding, downsample and nearest upsampl
     }
 }
 
+test "fused SwiGLU packs the same BF16 values as an independent activation pass" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.Host } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let x = tensor_series(37 * 256, 2)
+            let up = tensor_series(x.len(), 3)
+            let raw = Vec.filled<u8>(144 * 16, 0x31)
+            let mid = silu_product(mut gpu, x, up)?
+            let baseline = project(mut gpu, mid, raw, [], 256, 16, 12)?
+            let fused = project(mut gpu, x, raw, up, 256, 16, 12, true)?
+            assert baseline == fused
+            assert fused[0] != 0.0
+        }
+    }
+}
+
 test "a half-subgroup image leaves the first filter fragment aligned" {
     provide { std.Unsafe } {
         provide { Vk } {

@@ -160,7 +160,7 @@ priv fn dit_gated(mut gpu: Gpu, w: Weights, name: str, x: [f32]) -> Vec<f32>
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
     let gate = dit_project(mut gpu, w, "${name}.gate_layer", x, DIT_WIDTH, DIT_FF)?
     let up = dit_project(mut gpu, w, "${name}.proj", x, DIT_WIDTH, DIT_FF)?
-    silu_product(mut gpu, gate, up)?
+    gated_output(mut gpu, w, "${name}.out.weight", gate, up, DIT_FF, DIT_WIDTH)?
 }
 
 priv fn dit_strip(mut gpu: Gpu, w: Weights, block: str, mut hidden: [f32], attended: [f32], mods: [f32], prefix: u64)
@@ -168,8 +168,7 @@ priv fn dit_strip(mut gpu: Gpu, w: Weights, block: str, mut hidden: [f32], atten
     let update = dit_project(mut gpu, w, "${block}.attn.to_out.0", attended, DIT_WIDTH, DIT_WIDTH)?
     dit_residual(mut hidden, update, mods, 1, prefix)
     let x = dit_modulated_norm(hidden, mods, 2, prefix)
-    let mid = dit_gated(mut gpu, w, "${block}.img_mlp", x)?
-    let out = dit_project(mut gpu, w, "${block}.img_mlp.out", mid, DIT_FF, DIT_WIDTH)?
+    let out = dit_gated(mut gpu, w, "${block}.img_mlp", x)?
     dit_residual(mut hidden, out, mods, 3, prefix)
 }
 

@@ -227,8 +227,8 @@ pub fn attention(mut gpu: Gpu, q: [f32], k: [f32], v: [f32], heads: u64, kv_head
     if dim > 128 || (!limits.is_empty() && limits.len() != m) { fail .Invalid("Attention shape or mask is invalid") }
     let result = Vec.filled<f32>(q.len(), 0.0)
     let scale = std.f32.to_bits(1.0 / std.f32.sqrt(dim.to_f32()))
-    let program = attention_program(dim)
     let key = "flash-$dim"
+    let program = if gpu.pipelines.contains(key) { "" } else { attention_program(dim) }
     let pitch = blocks(dim, 16) * 32
     let ksize = blocks(n, 16) * kv_heads * pitch
     let max_rows = std.num.max<u64>(64, std.num.min<u64>(100663296 / d, 80000000000 / (d * n)) / 64 * 64)

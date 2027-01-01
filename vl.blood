@@ -60,9 +60,7 @@ priv fn vl_gated(mut gpu: Gpu, w: Weights, name: str, x: [f32]) -> Vec<f32>
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
     let gate = vl_project(mut gpu, w, "${name}.gate_proj", x, VL_WIDTH, 12288)?
     let up = vl_project(mut gpu, w, "${name}.up_proj", x, VL_WIDTH, 12288)?
-    if gate.len() > 4000000 { return silu_product(mut gpu, gate, up)? }
-    silu_mul(mut gate, up)
-    gate
+    gated_output(mut gpu, w, "${name}.down_proj.weight", gate, up, 12288, VL_WIDTH)?
 }
 
 priv fn vl_text_block(mut gpu: Gpu, w: Weights, layer: u64, mut hidden: [f32], mut scratch: Vec<f32>, layout: VlLayout, skip: u64)
@@ -82,8 +80,7 @@ priv fn vl_text_block(mut gpu: Gpu, w: Weights, layer: u64, mut hidden: [f32], m
     while begin < hidden.len() {
         let end = std.num.min(hidden.len(), begin + 2048 * VL_WIDTH)
         vl_normalize_text(mut scratch, hidden[begin..end], post)
-        let activated = vl_gated(mut gpu, w, mlp, scratch)?
-        let down = vl_project(mut gpu, w, "${mlp}.down_proj", activated, 12288, VL_WIDTH)?
+        let down = vl_gated(mut gpu, w, mlp, scratch)?
         vl_add(mut hidden[begin..end], down)
         begin = end
     }

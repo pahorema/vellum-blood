@@ -43,11 +43,21 @@ pub fn rms_norm(mut x: [f32], weight: [f32], eps: f32, offset: f32) {
     }
 }
 
-pub fn silu_mul(mut gate: [f32], up: [f32]) {
-    for i in 0..gate.len() {
-        let g = gate[i]
-        gate[i] = g * up[i] / (1.0 + std.f32.exp(-g))
+// Fuse the two expanded MLP branches into A packing for the final GEMM.
+// A low-rank adapter on that GEMM also needs its input, so materialize it
+// once in this case only.
+priv fn gated_output(mut gpu: Gpu, w: Weights, name: str, gate: [f32], up: [f32], k: u64, n: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    check_cancel(mut gpu)?
+    let shape = w.shape(name)?
+    if shape.len() != 2 || shape[0] != n || shape[1] != k || gate.len() != up.len() {
+        fail .Model("Invalid SwiGLU projection $name")
     }
+    if w.adapters.contains(name) {
+        let x = silu_product(mut gpu, gate, up)?
+        return linear_map(mut gpu, w, name, x, k)?
+    }
+    project(mut gpu, gate, w.raw(name)?, up, k, n, w.kind(name)?, true)?
 }
 
 priv fn check_cancel(mut gpu: Gpu) needs { std.sys.Fs } fails { Fault } {
@@ -69,6 +79,7 @@ priv struct Matrix {
     stride: u64 = 1
     pad: u64 = 0
     norm_silu: bool = false
+    swiglu: bool = false
 }
 
 priv fn blocks(n: u64, size: u64) -> u64 { (n + size - 1) / size }
@@ -85,16 +96,18 @@ priv fn submit_matrix(mut gpu: Gpu, spec: Matrix, a: [f32], b: [u8], c: [f32], m
         spec.pad.to_u32(), scale.to_bits()
     ]
     let key = if conv { "conv3" } else { "gemm" }
-    let pack_key = if spec.norm_silu { "pack-silu-${spec.kind}" } else { "pack-${spec.kind}" }
+    let pack_key = if spec.norm_silu { "pack-silu-${spec.kind}" } else if spec.swiglu { "pack-gated-${spec.kind}" } else { "pack-${spec.kind}" }
     let input_lanes = if spec.norm_silu { spec.width * spec.height * 32 } else { na }
-    gpu.packed(key, multiply_program(conv), a, b, c, mut dst, params,
+    let shader = if gpu.pipelines.contains(key) { "" } else { multiply_program(conv) }
+    let prepare = if gpu.pipelines.contains(pack_key) { "" } else { pack_program(spec.kind, spec.norm_silu, spec.swiglu) }
+    gpu.packed(key, shader, a, b, c, mut dst, params,
         blocks(spec.n, 64), blocks(spec.m, 64), 1,
-        pack_key, pack_program(spec.kind, spec.norm_silu), (na + nb) * 16, blocks(input_lanes + nb, 128))?
+        pack_key, prepare, (na + nb) * 16, blocks(input_lanes + nb, 128))?
 }
 
 // Keep a dispatch below the watchdog and limit temporary storage even for
 // 10-reference sequences. Split M only, so no change in summation order.
-priv fn project(mut gpu: Gpu, a: [f32], b: [u8], c: [f32], k: u64, n: u64, kind: u64) -> Vec<f32>
+priv fn project(mut gpu: Gpu, a: [f32], b: [u8], c: [f32], k: u64, n: u64, kind: u64, swiglu: bool = false) -> Vec<f32>
     needs { Vk, std.Unsafe } fails { Fault } {
     if n == 0 || k == 0 || k % 16 != 0 || n % 4 != 0 || a.len() % k != 0 || n > 536870908 / k {
         fail .Model("Invalid projection shape: ${a.len()} values, weight [$n, $k]")
@@ -105,8 +118,9 @@ priv fn project(mut gpu: Gpu, a: [f32], b: [u8], c: [f32], k: u64, n: u64, kind:
     let at: u64 = 0
     while at < m {
         let end = std.num.min(m, at + rows)
-        let spec = Matrix { m: end - at, n, k, kind }
-        submit_matrix(mut gpu, spec, a[at * k..end * k], b, c, mut out.slice_mut(at * n, end * n))?
+        let spec = Matrix { m: end - at, n, k, kind, swiglu }
+        let aux = if swiglu { c[at * k..end * k] } else { c }
+        submit_matrix(mut gpu, spec, a[at * k..end * k], b, aux, mut out.slice_mut(at * n, end * n))?
         at = end
     }
     out
