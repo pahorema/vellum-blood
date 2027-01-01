@@ -128,16 +128,11 @@ priv fn bank_attention(mut g: Gpu, mem: Banks, limits: [u32]) needs { Vk, std.Un
     let at: u64 = 0
     while at < mem.rows {
         check_cancel(mut g)?
-        let first = if limits.is_empty() { n } else { limits[at].to_u64() }
-        let causal = !limits.is_empty() && at + 1 < mem.rows && limits[at + 1].to_u64() == first + 1
-        let delta: u64 = if causal { 1 } else { 0 }
-        let bound = std.num.min(mem.rows, at + max_rows)
-        let stop = if limits.is_empty() { bound } else { at + 1 }
-        while stop < bound && limits[stop].to_u64() == first + (stop - at) * delta { stop += 1 }
+        let (stop, first, delta) = query_span(limits, at, std.num.min(mem.rows, at + max_rows), n)?
         let m = stop - at
         let qsize = blocks(m, 16) * pitch
         let total = if at == 0 { qsize + 2 * ksize } else { qsize }
-        let full = !causal && first == n
+        let full = delta == 0 && first == n
         let key = if full { "flash128" } else { "flash-128" }
         let pipe = if g.pipelines.lookup(key) is .Some(p) { p } else {
             let source = if full { flash128_program() } else { attention_program(128) }

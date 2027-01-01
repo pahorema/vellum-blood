@@ -214,6 +214,20 @@ priv fn spatial_attention(mut gpu: Gpu, q: [f32], k: [f32], v: [f32], dim: u64) 
     out
 }
 
+// A query strip can share one bound, or a causal ramp of bounds. Never
+// let either the host-backed or resident path span a change in that rule.
+priv fn query_span(limits: [u32], at: u64, bound: u64, n: u64) -> (u64, u64, u64) fails { Fault } {
+    if limits.is_empty() { return (bound, n, 0u64) }
+    let first = limits[at].to_u64()
+    if first == 0 || first > n { fail .Invalid("Attention bound outside sequence") }
+    let causal = at + 1 < bound && limits[at + 1].to_u64() == first + 1
+    let delta: u64 = if causal { 1 } else { 0 }
+    let stop = at + 1
+    while stop < bound && limits[stop].to_u64() == first + (stop - at) * delta { stop += 1 }
+    if first + (stop - at - 1) * delta > n { fail .Invalid("Causal mask exceeds sequence") }
+    (stop, first, delta)
+}
+
 pub fn attention(mut gpu: Gpu, q: [f32], k: [f32], v: [f32], heads: u64, kv_heads: u64, dim: u64, limits: [u32]) -> Vec<f32>
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
     let d = heads * dim
@@ -239,15 +253,7 @@ pub fn attention(mut gpu: Gpu, q: [f32], k: [f32], v: [f32], heads: u64, kv_head
     let at: u64 = 0
     while at < m {
         check_cancel(mut gpu)?
-        let first = if limits.is_empty() { n } else { limits[at].to_u64() }
-        if first == 0 || first > n { fail .Invalid("Attention bound outside sequence") }
-        let causal = !limits.is_empty() && at + 1 < m && limits[at + 1].to_u64() == first + 1
-        let delta: u64 = if causal { 1 } else { 0 }
-        let bound = std.num.min(m, at + max_rows)
-        let stop = if limits.is_empty() { bound } else { at + 1 }
-        while stop < bound && limits[stop].to_u64() == first + (stop - at) * delta { stop += 1 }
-        let end = first + (stop - at - 1) * delta
-        if end > n { fail .Invalid("Causal mask exceeds sequence") }
+        let (stop, first, delta) = query_span(limits, at, std.num.min(m, at + max_rows), n)?
         let qsize = blocks(stop - at, 16) * heads * pitch
         let total = if at == 0 { qsize + 2 * ksize } else { qsize }
         let params: [u32; 10] = [(stop - at).to_u32(), n.to_u32(), heads.to_u32(), kv_heads.to_u32(), first.to_u32(), delta.to_u32(), scale, dim.to_u32(), qsize.to_u32(), ksize.to_u32()]
