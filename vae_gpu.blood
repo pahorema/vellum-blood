@@ -1,0 +1,100 @@
+namespace studio
+
+// One subgroup per spatial location. F.normalize uses a floor on the L2
+// norm itself, not an epsilon added to the mean square like DiT's RMSNorm.
+// A preceding convolution's bias, normalization and SiLU share a dispatch.
+priv fn vae_norm_shader() -> str {
+    """
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Input { vec4 x[]; };
+layout(binding=1,std430) readonly buffer Gamma { vec4 gain[]; };
+layout(binding=2,std430) readonly buffer Bias { vec4 bias[]; };
+layout(binding=3,std430) writeonly buffer Output { vec4 y[]; };
+layout(push_constant) uniform Params { uint rows, chunks, hasBias, silu; float scale; };
+void main() {
+    uint row=(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x)*4u+gl_SubgroupID;
+    if(row>=rows) return;
+    uint base=row*chunks;
+    float sum=0.;
+    for(uint i=gl_SubgroupInvocationID;i<chunks;i+=32u) {
+        vec4 v=x[base+i];
+        if(hasBias!=0u) v+=bias[i];
+        sum+=dot(v,v);
+    }
+    float inv=scale/max(sqrt(subgroupAdd(sum)),1.e-12);
+    for(uint i=gl_SubgroupInvocationID;i<chunks;i+=32u) {
+        vec4 v=x[base+i];
+        if(hasBias!=0u) v+=bias[i];
+        v*=inv*gain[i];
+        if(silu!=0u) v/=1.+exp(-v);
+        y[base+i]=v;
+    }
+}
+"""
+}
+
+priv fn vae_normalize(mut gpu: Gpu, x: [f32], gamma: [f32], bias: [f32], silu: bool) -> Vec<f32>
+    needs { Vk, std.Unsafe } fails { Fault } {
+    let rows = x.len() / gamma.len()
+    let groups = (rows + 3) / 4
+    let nx = std.num.min<u64>(groups, 16384)
+    let params: [u32; 5] = [
+        rows.to_u32(), (gamma.len() / 4).to_u32(), if bias.is_empty() { 0 } else { 1 },
+        if silu { 1 } else { 0 }, std.f32.sqrt(gamma.len().to_f32()).to_bits()
+    ]
+    let result = Vec.filled<f32>(x.len(), 0.0)
+    gpu.flash("vae-norm", vae_norm_shader(), x, gamma, bias, mut result, params, nx, (groups + nx - 1) / nx, 1)?
+    result
+}
+
+// The only 3x3 with a reduction width not divisible by 16 is the RGBA
+// encoder stem. Load one straight-alpha pixel as a vec4; a subgroup covers
+// all 96 output channels without padding the input or materializing im2col.
+priv fn vae_stem_shader() -> str {
+    """
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Input { vec4 x[]; };
+layout(binding=1,std430) readonly buffer Filter { vec4 w[]; };
+layout(binding=2,std430) readonly buffer Bias { float bias[]; };
+layout(binding=3,std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint width, height; };
+void main() {
+    uint px=gl_WorkGroupID.x*4u+gl_SubgroupID, py=gl_WorkGroupID.y;
+    if(px>=width) return;
+    uint c=gl_SubgroupInvocationID;
+    vec3 sum=vec3(bias[c],bias[c+32u],bias[c+64u]);
+    for(uint tap=0u;tap<9u;tap++) {
+        uint sx=px+tap%3u-1u, sy=py+tap/3u-1u;
+        if(sx>=width || sy>=height) continue;
+        vec4 v=x[sy*width+sx];
+        uint j=tap*96u+c;
+        sum+=vec3(dot(v,w[j]),dot(v,w[j+32u]),dot(v,w[j+64u]));
+    }
+    uint d=(py*width+px)*96u+c;
+    y[d]=sum.x; y[d+32u]=sum.y; y[d+64u]=sum.z;
+}
+"""
+}
+
+priv fn vae_stem_order(weight: [f32]) -> Vec<f32> {
+    let ordered = Vec.with_capacity<f32>(weight.len())
+    for tap in 0..9 {
+        for c in 0..96 {
+            for i in 0..4 { ordered.push(weight[(c * 4 + i) * 9 + tap]) }
+        }
+    }
+    ordered
+}
+
+priv fn vae_stem(mut gpu: Gpu, pixels: [f32], width: u64, height: u64, weight: [f32], bias: [f32]) -> Vec<f32>
+    needs { Vk, std.Unsafe } fails { Fault } {
+    let params: [u32; 2] = [width.to_u32(), height.to_u32()]
+    let out = Vec.filled<f32>(width * height * 96, 0.0)
+    gpu.flash("vae-rgba", vae_stem_shader(), pixels, weight, bias, mut out, params, (width + 3) / 4, height, 1)?
+    out
+}
