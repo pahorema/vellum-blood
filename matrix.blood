@@ -28,7 +28,7 @@ float weight(uint i) {
 void main() {
     uint id=gl_GlobalInvocationID.x;
     if(id>=na+nb) return;
-    uint lane=id&31u;
+    uint lane=(id<na?id:id-na)&31u;
     uint row=(lane&6u)|((lane>>1u)&8u);
     uint col=(lane&8u)|((lane&1u)<<2u);
     uvec4 words;

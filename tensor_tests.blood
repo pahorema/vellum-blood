@@ -90,6 +90,25 @@ test "implicit OIHW convolution includes padding, downsample and nearest upsampl
     }
 }
 
+test "a half-subgroup image leaves the first filter fragment aligned" {
+    provide { std.Unsafe } {
+        provide { Vk } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let x = tensor_series(128, 5)
+            let w = Vec.filled<f32>(4 * 64 * 9, 0.0)
+            for i in 0..4 { w[i * 576 + i * 9 + 4] = 1.0 }
+            let spec = Matrix { m: 2, n: 4, k: 576, kind: 255, width: 2, height: 1, channels: 64, pad: 1 }
+            let out: [f32; 8] = [0.0; 8]
+            submit_matrix(mut gpu, spec, x, [], w, mut out)?
+            for i in 0..4 {
+                assert out[i] == x[i]
+                assert out[i + 4] == x[i + 64]
+            }
+        }
+    }
+}
+
 test "online attention respects grouped heads, causal text and bidirectional image spans" {
     provide { std.Unsafe } {
         provide { Vk, std.sys.Host } {
