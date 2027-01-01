@@ -1,0 +1,111 @@
+namespace studio
+
+// Non-binary-fraction test inputs exercise the half-ULP cases where doing a
+// reciprocal square root in one operation changes the packed BF16 inputs.
+priv fn bank_test_values(size: u64, seed: u32) -> Vec<f32> {
+    let x = Vec.with_capacity<f32>(size)
+    let state = seed
+    for _ in 0..size {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        x.push((state.to_f32() - 2147483648.0) / 4294967296.0)
+    }
+    x
+}
+
+priv fn bank_test_pass(m: u64, prefix: u64, cached: bool) -> DitPass {
+    let limits: Vec<u32> = []
+    if !cached {
+        for i in 0..m { limits.push(if i < prefix { (i + 1).to_u32() } else { m.to_u32() }) }
+    }
+    DitPass {
+        condition: DitCondition { blocks: bank_test_values(8 * DIT_WIDTH, 291), output: [] }
+        phases: bank_test_values(m * 128, 122), limits, heads: 32, prefix
+        active_prefix: if cached { 0 } else { prefix }
+    }
+}
+
+test "G17 inverse normalization matches ARM square root and division rounding" {
+    provide { std.Unsafe } {
+        provide { Vk } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let d = bank_test_values(32768, 6771)
+            for i in 0..d.len() { d[i] = d[i].abs() * 128.0 + DIT_EPS }
+            // Include the change in ULP spacing either side of powers of two.
+            for i in 0..40 {
+                let bits = (i.to_u32() + 107) << 23
+                for j in 0..5 { d[5 * i + j] = std.f32.from_bits(bits + j.to_u32() - 2) }
+            }
+            let shader = """
+#version 460
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Input { float a[]; };
+layout(binding=3,std430) writeonly buffer Output { float b[]; };
+${inverse_source()}
+void main() { uint i=gl_GlobalInvocationID.x; b[i]=inverseStd(a[i]); }
+"""
+            let out = Vec.filled<f32>(d.len(), 0.0)
+            gpu.dispatch("test-variance", shader, d, [], [], mut out, [], 256, 1, 1)?
+            for i in 0..d.len() { assert out[i] == 1.0 / d[i].sqrt() }
+        }
+    }
+}
+
+test "resident head normalization packs exact rotary BF16 after an unaligned prefix" {
+    provide { std.Unsafe } {
+        provide { Vk } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let m: u64 = 73
+            let x = bank_test_values(m * 4096, 9323)
+            let gamma = bank_test_values(128, 462)
+            let pass = bank_test_pass(m, 7, true)
+            let mem = open_banks(mut gpu, x, pass)?
+            vk_upload(vk_region(mem.first, 0, x.len() * 4), x)
+            bank_head(mut gpu, mem, gamma, 7)?
+            let bytes = x.len() * 2
+            let got = Vec.zeroed_u8(bytes)
+            let _ = Vk.download_bytes(mut got, mem.second.address + 7 * 8192, bytes)
+            rms_norm(mut x, gamma, DIT_EPS, 0.0)
+            dit_rotate(mut x, pass.phases, 32)
+            let want = Vec.zeroed_u8(bytes)
+            dit_pack_bf16(x, mut want)
+            assert got == want
+        }
+    }
+}
+
+@tag("models")
+test "real mixed-quant DiT block matches the streaming path on both prefill and cached decode" {
+    provide { std.Unsafe } {
+        provide { Vk, std.sys.Host } {
+            let gpu = Gpu.open()?
+            defer Gpu.close(move gpu)
+            let model = Weights.open(Job {}.transformer)?
+            defer Weights.close(move model)
+            let host = PrefixCache { state: .Collect }
+            defer PrefixCache.close(move host)
+            let device = PrefixCache { state: .Collect }
+            defer PrefixCache.close(move device)
+            let file: Option<std.os.Fd> = .None
+            defer dit_close_spill(move file)
+            for step in 0..2 {
+                let rows: u64 = if step == 0 { 69 } else { 64 }
+                let pass = bank_test_pass(rows, 5, step == 1)
+                let x = bank_test_values(rows * DIT_WIDTH, 1 + step.to_u32())
+                let expected = x.clone()
+                dit_block(mut gpu, model, 0, mut expected, pass, mut host, file)?
+                let mem = open_banks(mut gpu, x, pass)?
+                bank_block(mut gpu, model, mem, pass, 0, mut device, file)?
+                bank_norm(mut gpu, mem, pass.active_prefix, 3)?
+                let _ = Vk.download(mut x, mem.hidden.address, mem.hidden.range)
+                if step == 0 {
+                    assert host.ram[0] == device.ram[0]
+                    host.state = .Ready
+                    device.state = .Ready
+                }
+                for i in 0..x.len() { assert x[i] == expected[i] }
+            }
+        }
+    }
+}
