@@ -42,9 +42,17 @@ priv fn vae_spatial(mut gpu: Gpu, w: Weights, layer: str, x: [f32], grid: VaeGri
 
 priv fn vae_activated_conv(mut gpu: Gpu, w: Weights, layer: str, suffix: str, x: [f32], grid: VaeGrid, bias: [f32], outputs: u64) -> Vec<f32>
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
-    let gamma = vae_vector(w, "${layer}.norm${suffix}.gamma", grid.channels)?
-    let active = vae_normalize(mut gpu, x, gamma, bias, true)?
-    vae_spatial(mut gpu, w, "${layer}.conv$suffix", active, grid, outputs, 1)?
+    let name = "${layer}.conv${suffix}.weight"
+    vae_filter(w, name, grid.channels, outputs, 3)?
+    let factors = vae_vector(w, "${layer}.norm${suffix}.gamma", grid.channels)?
+    for value in bias { factors.push(value) }
+    let spec = Matrix {
+        m: grid.width * grid.height, n: outputs, k: grid.channels * 9, kind: w.kind(name)?,
+        width: grid.width, height: grid.height, channels: grid.channels, pad: 1, norm_silu: true
+    }
+    let out = Vec.filled<f32>(spec.m * outputs, 0.0)
+    submit_matrix(mut gpu, spec, x, w.raw(name)?, factors, mut out)?
+    out
 }
 
 priv fn vae_resnet(mut gpu: Gpu, w: Weights, layer: str, x: [f32], grid: VaeGrid, outputs: u64) -> Vec<f32>
@@ -90,7 +98,7 @@ priv fn vae_mid(mut gpu: Gpu, w: Weights, side: str, x: [f32], grid: VaeGrid) ->
     let attended = {
         let (q, k, v) = {
             let gamma = vae_vector(w, "${layer}.norm.gamma", c)?
-            let norm = vae_normalize(mut gpu, residual, gamma, [], false)?
+            let norm = vae_attention_norm(mut gpu, residual, gamma)?
             let qkv = vae_pointwise(mut gpu, w, "${layer}.to_qkv", norm, c, 3 * c)?
             vae_split_qkv(qkv, c)
         }

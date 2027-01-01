@@ -61,6 +61,7 @@ priv struct Matrix {
     channels: u64 = 0
     stride: u64 = 1
     pad: u64 = 0
+    norm_silu: bool = false
 }
 
 priv fn blocks(n: u64, size: u64) -> u64 { (n + size - 1) / size }
@@ -70,11 +71,18 @@ priv fn submit_matrix(mut gpu: Gpu, spec: Matrix, a: [f32], b: [u8], c: [f32], m
     let conv = spec.channels > 0
     let na = if conv { a.len() / 8 } else { blocks(spec.m, 16) * spec.k * 2 }
     let nb = blocks(spec.n, 16) * spec.k * 2
-    let params: [u32; 10] = [spec.m.to_u32(), spec.n.to_u32(), spec.k.to_u32(), na.to_u32(), nb.to_u32(), spec.width.to_u32(), spec.height.to_u32(), spec.channels.to_u32(), spec.stride.to_u32(), spec.pad.to_u32()]
+    let scale: f32 = if spec.norm_silu { spec.channels.to_f32().sqrt() } else { 0.0 }
+    let params: [u32; 11] = [
+        spec.m.to_u32(), spec.n.to_u32(), spec.k.to_u32(), na.to_u32(), nb.to_u32(),
+        spec.width.to_u32(), spec.height.to_u32(), spec.channels.to_u32(), spec.stride.to_u32(),
+        spec.pad.to_u32(), scale.to_bits()
+    ]
     let key = if conv { "conv3" } else { "gemm" }
+    let pack_key = if spec.norm_silu { "pack-silu-${spec.kind}" } else { "pack-${spec.kind}" }
+    let input_lanes = if spec.norm_silu { spec.width * spec.height * 32 } else { na }
     gpu.packed(key, multiply_program(conv), a, b, c, mut dst, params,
         blocks(spec.n, 64), blocks(spec.m, 64), 1,
-        "pack-${spec.kind}", pack_program(spec.kind), (na + nb) * 16, blocks(na + nb, 128))?
+        pack_key, pack_program(spec.kind, spec.norm_silu), (na + nb) * 16, blocks(input_lanes + nb, 128))?
 }
 
 // Keep a dispatch below the watchdog and limit temporary storage even for

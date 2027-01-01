@@ -38,26 +38,41 @@ test "vae GPU normalization uses a norm floor and optional bias and SiLU" {
             defer Gpu.close(move gpu)
             let x = Vec.filled<f32>(5 * 144, 0.0)
             let gamma = Vec.filled<f32>(144, 1.0)
-            let bias = Vec.filled<f32>(144, 0.0)
             x[144 + 143] = 0.00000000000025
             x[288] = 3.0
             x[288 + 1] = -4.0
             x[4 * 144 + 2] = 1.0
             gamma[143] = 0.5
             gamma[1] = 2.0
-            let plain = vae_normalize(mut gpu, x, gamma, [], false)?
+            let plain = vae_attention_norm(mut gpu, x, gamma)?
             assert plain[0] == 0.0
             assert (plain[144 + 143] - 1.5).abs() < 0.00001
             assert (plain[288] - 7.2).abs() < 0.00001
             assert (plain[288 + 1] + 19.2).abs() < 0.00001
             assert (plain[4 * 144 + 2] - 12.0).abs() < 0.00001
-            bias[0] = -3.0
-            bias[1] = 4.0
-            let fused = vae_normalize(mut gpu, x, gamma, bias, true)?
-            assert (fused[0] + 7.2 / (1.0 + std.f32.exp(7.2))).abs() < 0.00001
-            assert (fused[1] - 19.2).abs() < 0.00001
-            assert fused[288] == 0.0
-            assert fused[289] == 0.0
+            // Four center taps select channels 0, 1, 2 and 143. The last
+            // subgroup of pixels shares a workgroup with weight packing.
+            let spec = Matrix { m: 5, n: 4, k: 1296, kind: 0, width: 5, height: 1, channels: 144, pad: 1, norm_silu: true }
+            let filter = Vec.new<u8>()
+            for i in 0..4 {
+                let pick = if i == 3 { 143 } else { i }
+                for k in 0..1296 {
+                    let v: f32 = if k == pick * 9 + 4 { 1.0 } else { 0.0 }
+                    filter.push_u32_le(v.to_bits())
+                }
+            }
+            let fused = Vec.filled<f32>(20, 0.0)
+            submit_matrix(mut gpu, spec, x, filter, gamma, mut fused)?
+            assert (fused[7] - 1.5 / (1.0 + std.f32.exp(-1.5))).abs() < 0.004
+            assert (fused[18] - 12.0).abs() < 0.001
+            for i in 0..144 { gamma.push(0.0) }
+            gamma[144] = -3.0
+            gamma[145] = 4.0
+            submit_matrix(mut gpu, spec, x, filter, gamma, mut fused)?
+            assert (fused[0] + 7.2 / (1.0 + std.f32.exp(7.2))).abs() < 0.00002
+            assert (fused[1] - 19.25).abs() < 0.00001
+            assert fused[8] == 0.0
+            assert fused[9] == 0.0
         }
     }
 }
