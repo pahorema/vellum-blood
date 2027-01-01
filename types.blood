@@ -1,0 +1,56 @@
+namespace studio
+
+@derive(Show)
+pub enum Fault {
+    Invalid(str)
+    Model(str)
+    Device(str)
+    Stopped
+}
+
+@derive(std.Json)
+pub struct Job {
+    prompt: str = ""
+    negative: str = ""
+    turbo: bool = true
+    model: str = "weights/Qwen-Image-2.1-Turbo"
+    transformer: str = "weights/Qwen-Image-2.1-Turbo-GGUF/qwen-image-2.1-turbo-Q4_K_M.gguf"
+    references: Vec<str> = []
+    width: u64 = 1024
+    height: u64 = 1024
+    resolution: u64 = 1024
+    steps: u64 = 40
+    seed: u64 = 42
+    count: u64 = 1
+    cfg: f64 = 1.0
+    sigmas: Vec<f64> = []
+    cache: bool = true
+    output: str = "outputs/image.png"
+    embeddings: str = ""
+    negative_embeddings: str = ""
+    latents: str = ""
+    save_latents: bool = false
+    save_embeddings: bool = false
+}
+
+pub struct Pixels {
+    width: u64
+    height: u64
+    rgba: Vec<u8>
+}
+
+pub struct Tokens {
+    ids: Vec<u64>
+    drop_count: u64
+}
+
+pub struct Context {
+    hidden: Vec<f32>
+    image_mask: Vec<bool>
+}
+
+pub struct Latent {
+    width: u64
+    height: u64
+    data: Vec<f32>
+}
