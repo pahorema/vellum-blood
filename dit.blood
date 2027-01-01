@@ -1,0 +1,219 @@
+namespace studio
+
+priv const DIT_FF: u64 = 3 * DIT_WIDTH
+
+priv fn dit_project(mut gpu: Gpu, w: Weights, name: str, x: [f32], k: u64, n: u64) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let y = linear_map(mut gpu, w, "${name}.weight", x, k)?
+    if y.len() != x.len() / k * n { fail .Model("$name: expected $n output channels") }
+    y
+}
+
+priv fn dit_gamma(w: Weights, name: str, dim: u64) -> Vec<f32> fails { Fault } {
+    let g = w.load("${name}.weight")?
+    if g.len() != dim { fail .Model("$name: expected $dim normalization weights") }
+    g
+}
+
+// Image slots are overwritten by the VAE tokens in the joint sequence. Gather
+// only the remaining rows so even ten interleaved images need just one text MLP.
+priv fn dit_text_rows(ctx: Context, layout: DitLayout) -> Vec<f32> {
+    let n: u64 = 0
+    for part in layout.parts { if part.width == 0 { n += part.count } }
+    let rows = Vec.with_capacity<f32>(n * DIT_WIDTH)
+    for part in layout.parts {
+        if part.width == 0 {
+            rows.items.copy_from_slice(rows.len(), ctx.hidden, part.source * DIT_WIDTH, part.count * DIT_WIDTH)
+        }
+    }
+    rows
+}
+
+priv fn dit_text(mut gpu: Gpu, w: Weights, ctx: Context, layout: DitLayout) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let text = dit_text_rows(ctx, layout)
+    if text.is_empty() { return [] }
+    rms_norm(mut text, dit_gamma(w, "txt_in.text_norm", DIT_WIDTH)?, DIT_EPS, 1.0)
+    let inner = dit_project(mut gpu, w, "txt_in.in_layer", text, DIT_WIDTH, DIT_WIDTH)?
+    dit_gelu(mut inner)
+    dit_project(mut gpu, w, "txt_in.out_layer", inner, DIT_WIDTH, DIT_WIDTH)?
+}
+
+priv fn dit_joint(mut gpu: Gpu, w: Weights, ctx: Context, refs: [Latent], target: Latent, layout: DitLayout, cached: bool) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    if cached || layout.prefix == 0 {
+        return dit_project(mut gpu, w, "img_in", target.data, DIT_CHANNELS, DIT_WIDTH)?
+    }
+    let text = dit_text(mut gpu, w, ctx, layout)?
+    let cursor: u64 = 0
+    let joint = Vec.with_capacity<f32>(layout.total * DIT_WIDTH)
+    for part in layout.parts {
+        if part.width == 0 {
+            let count = part.count * DIT_WIDTH
+            joint.items.copy_from_slice(part.start * DIT_WIDTH, text, cursor, count)
+            cursor += count
+        } else {
+            let image = if part.source < refs.len() { refs[part.source].data.view_of() } else { target.data.view_of() }
+            let projected = dit_project(mut gpu, w, "img_in", image, DIT_CHANNELS, DIT_WIDTH)?
+            joint.append_copy(projected)
+        }
+    }
+    joint
+}
+
+priv struct DitCondition {
+    blocks: Vec<f32>
+    output: Vec<f32>
+}
+
+priv fn dit_condition(mut gpu: Gpu, w: Weights, t: f32, with_prefix: bool) -> DitCondition
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let sinusoid = dit_time_features(t, with_prefix)
+    let a = dit_project(mut gpu, w, "time_text_embed.timestep_embedder.linear_1", sinusoid, 256, DIT_WIDTH)?
+    dit_silu(mut a)
+    let b = dit_project(mut gpu, w, "time_text_embed.timestep_embedder.linear_2", a, DIT_WIDTH, DIT_WIDTH)?
+    // Both the shared block projection and the output projection start with SiLU.
+    dit_silu(mut b)
+    let blocks = dit_project(mut gpu, w, "modulation.1", b, DIT_WIDTH, 4 * DIT_WIDTH)?
+    dit_prepare_modulation(mut blocks)
+    let output = dit_project(mut gpu, w, "norm_out.linear", b.view_of()[..DIT_WIDTH], DIT_WIDTH, DIT_WIDTH)?
+    for v in mut output { v += 1.0 }
+    DitCondition { blocks, output }
+}
+
+// Group complete heads, never key tokens: even the largest reference sets
+// retain a single softmax over all visible keys. Each Q/K/V buffer is bounded
+// at 384 MiB for supported canvases, including ten 2K reference images.
+priv fn dit_group_heads(total: u64) -> u64 {
+    let heads = DIT_HEADS
+    while heads > 1 && total * heads * DIT_DIM > 100663296 { heads /= 2 }
+    heads
+}
+
+priv struct DitPass {
+    condition: DitCondition
+    phases: Vec<f32>
+    limits: Vec<u32>
+    heads: u64
+    prefix: u64
+    active_prefix: u64
+}
+
+priv fn dit_head_group(mut gpu: Gpu, w: Weights, name: str, x: [f32], pass: DitPass, layer: u64, group: u64,
+    skip: u64, mut cache: PrefixCache, file: Option<std.os.Fd>) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let width = pass.heads * DIT_DIM
+    let start = group * width
+    let q = linear_rows(mut gpu, w, "${name}.to_q.weight", x[skip * DIT_WIDTH..], DIT_WIDTH, start, width)?
+    let k = linear_rows(mut gpu, w, "${name}.to_k.weight", x, DIT_WIDTH, start, width)?
+    let v = linear_rows(mut gpu, w, "${name}.to_v.weight", x, DIT_WIDTH, start, width)?
+    rms_norm(mut q, dit_gamma(w, "${name}.norm_q", DIT_DIM)?, DIT_EPS, 0.0)
+    rms_norm(mut k, dit_gamma(w, "${name}.norm_k", DIT_DIM)?, DIT_EPS, 0.0)
+    dit_rotate(mut q, pass.phases.view_of()[skip * DIT_DIM..], pass.heads)
+    dit_rotate(mut k, pass.phases, pass.heads)
+    let size = pass.prefix * width
+    if cache.state is .Ready {
+        let index = layer * (DIT_HEADS / pass.heads) + group
+        k = dit_cache_load(cache, index, size, false, k)
+        v = dit_cache_load(cache, index, size, true, v)
+    } else if cache.state is .Collect {
+        dit_cache_append(mut cache, file, k.view_of()[..size], v.view_of()[..size])
+    }
+    let limits = if skip == 0 { pass.limits.view_of() } else { pass.limits.view_of()[..0] }
+    attention(mut gpu, q, k, v, pass.heads, pass.heads, DIT_DIM, limits)?
+}
+
+priv fn dit_merge_heads(mut dst: Vec<f32>, group: u64, width: u64, part: [f32]) {
+    for row in 0..part.len() / width {
+        dst.items.copy_from_slice(row * DIT_WIDTH + group * width, part, row * width, width)
+    }
+}
+
+priv fn dit_attention(mut gpu: Gpu, w: Weights, name: str, hidden: [f32], pass: DitPass, layer: u64, skip: u64,
+    mut cache: PrefixCache, file: Option<std.os.Fd>) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let x = dit_modulated_norm(hidden, pass.condition.blocks, 0, pass.active_prefix)
+    if pass.heads == DIT_HEADS {
+        return dit_head_group(mut gpu, w, name, x, pass, layer, 0, skip, mut cache, file)?
+    }
+    let merged = Vec.filled<f32>(hidden.len() - skip * DIT_WIDTH, 0.0)
+    for group in 0..DIT_HEADS / pass.heads {
+        let part = dit_head_group(mut gpu, w, name, x, pass, layer, group, skip, mut cache, file)?
+        dit_merge_heads(mut merged, group, pass.heads * DIT_DIM, part)
+    }
+    merged
+}
+
+priv fn dit_gated(mut gpu: Gpu, w: Weights, name: str, x: [f32]) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let gate = dit_project(mut gpu, w, "${name}.gate_layer", x, DIT_WIDTH, DIT_FF)?
+    let up = dit_project(mut gpu, w, "${name}.proj", x, DIT_WIDTH, DIT_FF)?
+    silu_product(mut gpu, gate, up)?
+}
+
+priv fn dit_strip(mut gpu: Gpu, w: Weights, block: str, mut hidden: [f32], attended: [f32], mods: [f32], prefix: u64)
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let update = dit_project(mut gpu, w, "${block}.attn.to_out.0", attended, DIT_WIDTH, DIT_WIDTH)?
+    dit_residual(mut hidden, update, mods, 1, prefix)
+    let x = dit_modulated_norm(hidden, mods, 2, prefix)
+    let mid = dit_gated(mut gpu, w, "${block}.img_mlp", x)?
+    let out = dit_project(mut gpu, w, "${block}.img_mlp.out", mid, DIT_FF, DIT_WIDTH)?
+    dit_residual(mut hidden, out, mods, 3, prefix)
+}
+
+priv fn dit_block(mut gpu: Gpu, w: Weights, layer: u64, mut hidden: [f32], pass: DitPass,
+    mut cache: PrefixCache, file: Option<std.os.Fd>) needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let block = "transformer_blocks.$layer"
+    // Prefix K/V still matter in the final layer, but its queries and MLP
+    // outputs can no longer influence any target token.
+    let skip = if layer + 1 == DIT_LAYERS { pass.active_prefix } else { 0 }
+    let attended = dit_attention(mut gpu, w, "${block}.attn", hidden, pass, layer, skip, mut cache, file)?
+    // Only attention communicates between rows. Bound the 3x-wide SwiGLU
+    // intermediates with strips and update the residual stream in place.
+    let at = skip
+    let rows = hidden.len() / DIT_WIDTH
+    while at < rows {
+        let end = std.num.min(rows, at + 4096)
+        let prefix = if at < pass.active_prefix { pass.active_prefix - at } else { 0 }
+        let part = attended.view_of()[(at - skip) * DIT_WIDTH..(end - skip) * DIT_WIDTH]
+        dit_strip(mut gpu, w, block, mut hidden[at * DIT_WIDTH..end * DIT_WIDTH], part, pass.condition.blocks, prefix)?
+        at = end
+    }
+}
+
+/// Predict flow velocity for only the target of an unpadded Qwen-Image 2.1
+/// sequence. Keep separate caches for the two branches of classifier-free guidance.
+pub fn predict(mut gpu: Gpu, w: Weights, ctx: Context, refs: [Latent], target: Latent, t: f32,
+    mut cache: PrefixCache, use_cache: bool) -> Vec<f32> needs { Vk, Disk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    if !(t >= 0.0 && t <= 1.0) { fail .Invalid("Transformer timestep must be in [0, 1]") }
+    let layout = dit_layout(ctx, refs, target)?
+    let file = dit_begin_cache(mut cache, layout, ctx, refs, use_cache)
+    defer dit_close_spill(move file)
+    errdefer dit_reset_cache(mut cache)
+    let cached = cache.state is .Ready
+    let active_prefix = if cached { 0 } else { layout.prefix }
+    let hidden = dit_joint(mut gpu, w, ctx, refs, target, layout, cached)?
+    let pass = DitPass {
+        condition: dit_condition(mut gpu, w, t, active_prefix != 0)?
+        phases: dit_rotary(layout, cached)
+        limits: dit_limits(layout, cached)
+        heads: dit_group_heads(layout.total)
+        prefix: layout.prefix
+        active_prefix
+    }
+    for layer in 0..DIT_LAYERS {
+        let mode = match cache.state {
+            .Empty => ""
+            .Collect => if file is .Some(_) { " · caching references on disk" } else { " · caching prefix" }
+            .Ready => " · cached prefix"
+            .Recompute => " · insufficient cache storage, recomputing prefix"
+        }
+        progress("Transformer ${layer + 1}/$DIT_LAYERS$mode")?
+        dit_block(mut gpu, w, layer, mut hidden, pass, mut cache, file)?
+    }
+    let rows = hidden.view_of()[active_prefix * DIT_WIDTH..]
+    let norm = dit_modulated_norm(rows, pass.condition.output, 0, 0)
+    let velocity = dit_project(mut gpu, w, "proj_out", norm, DIT_WIDTH, DIT_CHANNELS)?
+    dit_finish_cache(mut cache, file)
+    velocity
+}

@@ -1,0 +1,215 @@
+namespace studio
+
+priv fn dit_test_image(width: u64, height: u64) -> Latent {
+    Latent { width, height, data: Vec.filled(width * height * 64, 0.0) }
+}
+
+priv fn dit_test_context(move image_mask: Vec<bool>) -> Context {
+    let hidden = Vec.filled<f32>(4096 * image_mask.len(), 0.0)
+    Context { hidden, image_mask }
+}
+
+priv fn dit_test_layout() -> DitLayout fails { Fault } {
+    let ctx = dit_test_context([false, false, true, true, true, false])
+    let refs = [dit_test_image(2, 2), dit_test_image(4, 2)]
+    dit_layout(ctx, refs, dit_test_image(2, 2))?
+}
+
+priv fn dit_close_enough(actual: f32, expected: f32) -> bool {
+    (actual - expected).abs() < 0.00001
+}
+
+test "dit: neighboring images remain distinct bidirectional blocks in causal text" {
+    let layout = dit_test_layout()?
+    let bounds: Vec<u32> = [1, 2, 6, 6, 6, 6, 14, 14, 14, 14, 14, 14, 14, 14, 15, 19, 19, 19, 19]
+    assert dit_limits(layout, false) == bounds
+    assert dit_limits(layout, true).is_empty()
+    assert layout.parts[1].source == 0 && layout.parts[2].source == 1
+    assert layout.parts[3].source == 5 && layout.parts[3].start == 14
+    assert layout.prefix == 15 && layout.total == 19
+}
+
+test "dit: ten disjoint references and the adjacent target keep independent key limits" {
+    let refs = Vec.from_fn<Latent>(10) { i => dit_test_image(2, (i + 1) * 2) }
+    let mask: Vec<bool> = []
+    for i in 0..10 {
+        mask.push(false)
+        for _ in 0..=i { mask.push(true) }
+    }
+    let ctx = dit_test_context(move mask)
+    let layout = dit_layout(ctx, refs, dit_test_image(2, 4))?
+    let all = dit_limits(layout, false)
+    assert all[0] == 1 && all[1] == 5 && all[5] == 6
+    assert all[190] == 230 && all[229] == 230 && all[230] == 238
+    assert layout.parts[20].frame == 120
+}
+
+test "dit: missing, interrupted, excess and malformed image slots are rejected" {
+    let refs = [dit_test_image(4, 2)]
+    let target = dit_test_image(2, 2)
+    let missing = dit_test_context([false, true])
+    let interrupted = dit_test_context([true, false, true])
+    let excess = dit_test_context([true, true, true])
+    assert (try dit_layout(missing, refs, target)).is_err()
+    assert (try dit_layout(interrupted, refs, target)).is_err()
+    assert (try dit_layout(excess, refs, target)).is_err()
+    let invalid = Latent { width: std.u64.MAX, height: 2, data: Vec.filled(256, 0.0) }
+    assert (try dit_image_count(invalid)).is_err()
+    let malformed = Context { hidden: [], image_mask: [false] }
+    assert (try dit_layout(malformed, [], target)).is_err()
+}
+
+test "dit: pure text and target positions have separate frame and grid semantics" {
+    let ctx = dit_test_context([false, false, false])
+    let layout = dit_layout(ctx, [], dit_test_image(2, 2))?
+    let expected: Vec<u32> = [1, 2, 3, 7, 7, 7, 7]
+    assert dit_limits(layout, false) == expected
+    let phases = dit_rotary(layout, false)
+    for axis in [0u64, 16, 72] {
+        assert dit_close_enough(phases[128 + axis], 0.540302306)
+        assert dit_close_enough(phases[128 + axis + 1], 0.841470985)
+    }
+    let target = 3 * DIT_DIM
+    assert dit_close_enough(phases[target], -0.9899924966)
+    assert dit_close_enough(phases[target + 17], -0.841470985)
+    assert phases[target + 128 + 73] == 0.0
+    assert phases[target + 256 + 17] == 0.0
+}
+
+test "dit: cached RoPE retains all prior frame advances and rotates adjacent pairs per head" {
+    let layout = dit_test_layout()?
+    let phases = dit_rotary(layout, false)
+    let cached = dit_rotary(layout, true)
+    assert cached.view_of().eq(phases.view_of()[15 * 128..])
+    assert dit_close_enough(phases[6 * 128], -0.6536436209)
+    assert dit_close_enough(phases[6 * 128 + 73], -0.909297427)
+    assert dit_close_enough(phases[14 * 128 + 17], 0.989358247)
+    assert dit_close_enough(cached[0], -0.9111302619)
+    assert dit_close_enough(cached[4], 0.6216099683)
+    let x = Vec.filled<f32>(2 * 128, 0.0)
+    x[0] = 2.0
+    x[1] = 3.0
+    x[128 + 72] = 2.0
+    x[128 + 73] = 3.0
+    let data = x.view_of_mut()
+    dit_rotate(mut data, cached.view_of()[..128], 2)
+    assert dit_close_enough(x[0], -3.0586159795) && dit_close_enough(x[1], -1.9091538152)
+    assert dit_close_enough(x[128 + 72], 3.6050175662) && dit_close_enough(x[128 + 73], -0.062035052)
+}
+
+test "dit: 1000-scaled cosine-first time features and real zero timestep" {
+    let t = dit_time_features(0.5, true)
+    assert dit_close_enough(t[0], -0.88384927) && dit_close_enough(t[128], -0.46777181)
+    assert dit_close_enough(t[32], 0.96496603) && dit_close_enough(t[160], -0.26237485)
+    assert dit_close_enough(t[64], 0.28366219) && dit_close_enough(t[192], -0.95892427)
+    assert dit_close_enough(t[127], 0.99855687) && dit_close_enough(t[255], 0.05370454)
+    let zero = dit_time_features(0.0, false)
+    assert zero[0] == 1.0 && zero[127] == 1.0 && zero[128] == 0.0
+    assert zero.view_of().eq(t.view_of()[256..])
+}
+
+test "dit: scales, tanh gates and zero-time prefix split survive a mixed strip" {
+    let params = Vec.filled<f32>(8 * DIT_WIDTH, 0.0)
+    params[0] = 1.0
+    params[4 * DIT_WIDTH] = -0.5
+    params[3 * DIT_WIDTH] = 0.2
+    params[7 * DIT_WIDTH] = -0.35
+    let values = params.view_of_mut()
+    dit_prepare_modulation(mut values)
+    let x = Vec.from_fn<f32>(2 * DIT_WIDTH) { i => (i % 4).to_f32() + 10000.0 }
+    let norm = dit_modulated_norm(x, params, 0, 1)
+    assert dit_close_enough(norm[0], -0.670820125)
+    assert dit_close_enough(norm[1], -0.447213417)
+    assert dit_close_enough(norm[DIT_WIDTH], -2.6832805)
+    let state = Vec.filled<f32>(2 * DIT_WIDTH, 1.0)
+    let dst = state.view_of_mut()
+    dit_residual(mut dst, norm, params, 3, 1)
+    assert dit_close_enough(state[0], 1.0 - 0.3363755443 * norm[0])
+    assert dit_close_enough(state[DIT_WIDTH], 1.0 + 0.1973753202 * norm[DIT_WIDTH])
+    assert state[1] == 1.0 && state[DIT_WIDTH + 1] == 1.0
+}
+
+test "dit: projection activation variants differ from one another" {
+    let text: [f32; 3] = [-1.5, 0.0, 2.75]
+    let time = text
+    dit_gelu(mut text)
+    dit_silu(mut time)
+    assert dit_close_enough(text[0], -0.100428423) && dit_close_enough(text[2], 2.742276856)
+    assert dit_close_enough(time[0], -0.273638286) && dit_close_enough(time[2], 2.584761712)
+}
+
+test "dit: cache identity ignores replaced VLM slots, but not text or reference changes" {
+    let ctx = dit_test_context([false, true])
+    let refs = [dit_test_image(2, 2)]
+    let target = dit_test_image(2, 4)
+    let plan = dit_layout(ctx, refs, target)?
+    let original = dit_cache_key(plan, ctx, refs)
+    ctx.hidden[4096] = 77.0
+    assert dit_cache_key(plan, ctx, refs) == original
+    ctx.hidden[100] = 1.0
+    assert dit_cache_key(plan, ctx, refs) != original
+    ctx.hidden[100] = 0.0
+    refs[0].data[63] = -0.25
+    assert dit_cache_key(plan, ctx, refs) != original
+}
+
+test "dit: cache matches attention BF16 ties-to-even and preserves the full target" {
+    provide { std.sys.MemFs } {
+        let cache = PrefixCache { state: .Collect }
+        defer PrefixCache.close(move cache)
+        let file: Option<std.os.Fd> = .None
+        defer dit_close_spill(move file)
+        let k: [f32; 4] = [1.00390625, 1.01171875, -1.01171875, 131072.0]
+        let v: [f32; 4] = [3.0, -4.5, 0.25, 1.0]
+        dit_cache_append(mut cache, file, k, v)
+        dit_finish_cache(mut cache, file)
+        let expected: Vec<f32> = [1.0, 1.015625, -1.015625, 131072.0, 1.01171875]
+        assert dit_cache_load(cache, 0, 4, false, [1.01171875]) == expected
+        assert dit_cache_load(cache, 0, 4, true, []).view_of().eq(v)
+    }
+}
+
+test "dit: a mapped spill retains independent K and V for each head group after unlink" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dit-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("kv")?
+        let cache = PrefixCache { state: .Collect }
+        defer PrefixCache.close(move cache)
+        let file: Option<std.os.Fd> = .Some(std.sys.Fs.open(path, .ReadWriteCreateNew)?)
+        defer dit_close_spill(move file)
+        std.sys.Fs.remove(path)?
+        let a: [f32; 4] = [-10.0, 20.0, 30.0, -40.0]
+        let b: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+        dit_cache_append(mut cache, file, a, b)
+        dit_cache_append(mut cache, file, b, a)
+        dit_finish_cache(mut cache, file)
+        assert cache.state is .Ready
+        assert dit_cache_load(cache, 0, 4, false, []).view_of().eq(a)
+        assert dit_cache_load(cache, 1, 4, true, []).view_of().eq(a)
+        assert dit_cache_load(cache, 1, 4, false, []).view_of().eq(b)
+    }
+}
+
+test "dit: projection gathers only text on both sides of expanded images" {
+    let ctx = dit_test_context([true, false, true, true, false, false])
+    let refs = [dit_test_image(2, 2), dit_test_image(2, 4)]
+    for i in 0..ctx.hidden.len() { ctx.hidden[i] = i.to_f32() }
+    let layout = dit_layout(ctx, refs, dit_test_image(4, 2))?
+    let rows = dit_text_rows(ctx, layout)
+    assert rows[0] == 4096.0
+    assert rows[4095] == 8191.0 && rows[4096] == 16384.0
+    assert rows[12287] == 24575.0
+}
+
+test "dit: long-sequence head partition restores token-major order" {
+    let heads = dit_group_heads(11 * 16384)
+    let width = heads * DIT_DIM
+    assert width * 11 * 16384 * 4 <= 384 * 1024 * 1024
+    let rows = Vec.filled<f32>(2 * DIT_WIDTH, 0.0)
+    for group in 0..DIT_HEADS / heads {
+        let part = Vec.from_fn<f32>(2 * width) { i => (group * width + (i / width) * DIT_WIDTH + i % width).to_f32() }
+        dit_merge_heads(mut rows, group, width, part)
+    }
+    for i in 0..rows.len() { assert rows[i] == i.to_f32() }
+}
