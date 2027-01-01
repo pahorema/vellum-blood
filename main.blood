@@ -42,6 +42,15 @@ priv fn cli(args: [str]) -> u8
                 return worker(dir)?
             }
             "--inspect" => {
+                if args[1].ends_with(".header") {
+                    let header = std.sys.Fs.read_regular_bounded(args[1], 100000000) catch {
+                        std.sys.IoError { kind, .. } => fail .Invalid("Cannot read header: ${kind.message()}")
+                    }
+                    let names = Weights.inspect_gguf(header.view_of(), 0)?
+                    say_line("${names.len()} logical tensors · GGUF header only")?
+                    for name in names { say_line(name)? }
+                    return 0
+                }
                 let weights = Weights.open(args[1])?
                 defer Weights.close(move weights)
                 let layers: u64 = 0
@@ -56,7 +65,11 @@ priv fn cli(args: [str]) -> u8
                     }
                 }
                 if layers != 32 { fail .Model("Expected 32 Qwen-Image-2.1 layers; found $layers") }
-                say_line("$layers transformer blocks · ${weights.shape("img_in.weight")?} input projection")?
+                let input = weights.rows("img_in.weight", 0, 1)?
+                let energy: f32 = 0.0
+                for x in input { energy += x * x }
+                if !energy.is_finite() || energy == 0.0 { fail .Model("Invalid input projection") }
+                say_line("$layers transformer blocks · ${weights.shape("img_in.weight")?} input projection · row 0 norm ${energy.sqrt()}")?
                 for k in sizes.keys_view() { say_line("GGML type $k: ${sizes.lookup(k) ?? 0} query projections")? }
                 return 0
             }

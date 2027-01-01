@@ -8,8 +8,8 @@ priv fn weights_test_safe(path: str, header: str, payload: [u8]) needs { std.sys
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move file))?
 }
 
-priv fn weights_test_invalid(path: str) -> bool needs { std.sys.Fs } {
-    let w = Weights.open(path) catch { Fault.Model(_) => return true, _ => return false }
+priv fn weights_test_invalid(path: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    let w = Weights.open(path) catch { Fault.Model(_) => return true, _ => ? }
     Weights.close(move w)
     false
 }
@@ -53,7 +53,7 @@ test "weights reject invalid Safetensors ranges, shapes and duplicates" {
         ]
         for header in headers {
             weights_test_safe("bad.safetensors", header, b"1234")?
-            assert weights_test_invalid("bad.safetensors")
+            assert weights_test_invalid("bad.safetensors")?
         }
     }
 }
@@ -73,7 +73,7 @@ test "weights reject missing, unlisted, escaping and mismatched shards" {
         ]
         for index in indexes {
             std.sys.write_text("model/model.safetensors.index.json", index)?
-            assert weights_test_invalid("model")
+            assert weights_test_invalid("model")?
         }
     }
 }
