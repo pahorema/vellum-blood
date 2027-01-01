@@ -1,0 +1,80 @@
+# Vellum
+
+A local image studio for **Qwen-Image-2.1** and **Qwen-Image-2.1-Turbo**, targeting an Apple M5 Pro on Aurora Silicon Linux. The window, tokenizer, checkpoint readers, model graph, scheduler, sampler and Vulkan host are written in [Blood](https://blood-lang.org/). Blood generates specialized GLSL compute kernels at runtime; shaderc compiles them to SPIR-V for Mesa Borealis. No model server, Python runtime, CUDA, Torch, Diffusers, GGML runtime, or other inference engine is used by the app.
+
+![Vellum on Wayland showing a generated landscape, editing controls and prompt aids](assets/studio.png)
+
+**Research and evaluation only for the published Qwen weights.** Read [QWEN-LICENSE](QWEN-LICENSE) and [Notice](Notice) before downloading. Commercial use of the models requires a separate license. This is an independent implementation, not a Qwen product. Weights, prompts, local gallery records and private inputs are not part of this checkout.
+
+## Build and launch
+
+Requirements: ARM64 Linux, Blood **0.0.26**, Clang 19 or newer, Make, Git, curl, unzip, sha256sum, Bubblewrap, the Vulkan loader, `libshaderc_shared`, and the usual [Blood UI Linux](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/ui) development libraries (Wayland, XCB, xkbcommon, HarfBuzz, FreeType, Fontconfig). Install `desktop-file-utils` for launcher integration. The inference device must expose Apple 32-lane subgroups, BF16 and FP16 16×16×16 cooperative matrix multiplication with FP32 accumulation. This is **not** a generic Vulkan or macOS build.
+
+```sh
+make
+make run
+# Optional: add Vellum to your desktop's application launcher
+make install
+```
+
+Use `make`, not an unconfigured `blood build`: Blood UI can otherwise compile without a working Linux renderer. The Makefile verifies the upstream ARM64 wgpu-native 29.0.1.1 SDK, sets the SDK instance flag for Borealis's zero Vulkan conformance version, and exposes the headers and library under `/usr/local` **only in the build namespace**. No root install. The launcher and SDK search path point into this checkout; rebuild and reinstall if you move it. The renderer is for the window only; inference uses Vulkan directly.
+
+## Install local models
+
+The **Models** tab accepts arbitrary local paths. For the built-in presets, use the layout below. A GGUF is only the diffusion transformer: even the smallest quant needs a tokenizer, the Qwen3-VL text and vision towers, and the RGBA VAE. The two variants can share the Turbo components. The default combination is about **22.4 GB** on disk.
+
+For example, with the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) outside the application:
+
+```sh
+hf download Qwen/Qwen-Image-2.1-Turbo \
+  --revision fc13ba1986fcb905854dc8de2f52eee395f49b5b \
+  --include 'processor/*' 'text_encoder/*' 'vae/*' 'scheduler/*' 'model_index.json' 'LICENSE' \
+  --local-dir weights/Qwen-Image-2.1-Turbo
+hf download unsloth/Qwen-Image-2.1-Turbo-GGUF qwen-image-2.1-turbo-Q4_K_M.gguf \
+  --revision bd53e520a64472adaff780da0b2f2d7eb1605e30 \
+  --local-dir weights/Qwen-Image-2.1-Turbo-GGUF
+hf download unsloth/Qwen-Image-2.1-GGUF qwen-image-2.1-Q4_K_M.gguf \
+  --revision 2c31ccd392b367a6637841a143813320a02dff55 \
+  --local-dir weights/Qwen-Image-2.1-GGUF
+```
+
+For original Safetensors, download `transformer/*` into the matching model directory too. Keep each shard index and **all** its shards together. To use the original Standard encoders, download its `processor/*`, `text_encoder/*`, and `vae/*` under `weights/Qwen-Image-2.1` and set **Shared components** to that directory. Do not edit or replace mapped files while a render is running.
+
+| Publisher | Transformer location |
+| --- | --- |
+| [Standard](https://huggingface.co/Qwen/Qwen-Image-2.1) | `weights/Qwen-Image-2.1/transformer/` |
+| [Turbo](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) | `weights/Qwen-Image-2.1-Turbo/transformer/` |
+| [Standard GGUF](https://huggingface.co/unsloth/Qwen-Image-2.1-GGUF) | `weights/Qwen-Image-2.1-GGUF/qwen-image-2.1-<type>.gguf` |
+| [Turbo GGUF](https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF) | `weights/Qwen-Image-2.1-Turbo-GGUF/qwen-image-2.1-turbo-<type>.gguf` |
+
+Both Unsloth releases: `F16`, `Q2_K`, `Q3_K_S`, `Q3_K_M`, `Q3_K_XL`, `Q4_K_S`, `Q4_K_M`, `Q5_K_S`, `Q5_K_M`, `Q6_K`, `Q6_K_XL`, `Q8_0`. A **+** in Models means a file is present, not that it has been verified. Standard and Turbo have different weights and sampling schedules; select the correct variant when using custom paths.
+
+## Work in the studio
+
+- **Compose** accepts multiline Unicode prompts. Use **Prompt aids** to insert editable instructions for lettering, style transfer, identity, product preservation, composition, extraction or layer editing. Use quotation marks for exact lettering. These are instructions to the model, not deterministic face locks, vector typography, or a separate segmentation engine.
+- **References** are numbered in order. Add one to edit it, or combine up to ten. **Mark up** draws circles and brush marks on a copy. A mask is a separate image, white for edit and black for preserve. Paint it or import a file; non-opaque masks use alpha, opaque masks use luminance. Mask slots count toward ten. Instructions are appended automatically. A mask guides the model; it does not force pixel equality outside the selection.
+- **RGBA** adds the recommended transparency wording. The VAE reads and writes four channels; only the vision encoder sees references composited over white. Inspect alpha on the checkerboard. PNG retains model-predicted values, including near-zero alpha, without chroma-keying.
+- **Canvas** provides 512, 1024, 1536 and 2K size levels. Native 2K presets are 2048×2048, 2400×1792, 1792×2400, 2528×1696, 1696×2528, 2752×1536 and 1536×2752. Custom sides are positive multiples of 32. Auto follows the last reference's aspect ratio or makes a square. Resolution also controls the area used for each reference; reduce it independently for large sets.
+- **Sampling** defaults to CFG 1, cached prefix, 40 dynamic-shift steps on Standard, or the checkpoint's fixed eight sigmas on Turbo. Explicit decreasing sigmas override either schedule; omit terminal zero. True guidance needs CFG above 1 **and** a negative prompt or negative embeddings. Each CFG branch has a separate prefix. For prompt batches, enable **Batch multiple prompts** and separate prompts with `---` on a line by itself. The image count applies per prompt.
+- **LoRA** accepts local transformer adapters in Safetensors with A/B, PEFT default or down/up pairs. Add multiple adapters and adjust strengths. Updates are applied at inference without rewriting the base model. The two standalone Qwen prompt-rewriter models are separate releases, not part of these image checkpoints.
+- **History** reopens completed desktop renders, restores settings and strokes, or makes any output a new reference. Keep original input files and output paths available. **Ctrl+Enter** generates, **Ctrl+O** opens a reference, **Ctrl+Z** undoes a mark, **Ctrl+0** resets zoom and **F11** toggles fullscreen.
+
+The worker runs in a separate process of the same executable. One render holds the workspace lock; a second render is refused rather than risking memory exhaustion. Cancellation is cooperative between GPU operations. Requests, progress, timings in nanoseconds, logs and gallery records are local to `.studio/`; output defaults to `outputs/`. These may contain sensitive text or images. Vellum does not contact a network service during inference.
+
+## Reproduce a run
+
+```sh
+build/vellum --template > request.json
+# Edit prompt, model paths, size, seed and output in request.json
+build/vellum --render request.json
+build/vellum --inspect weights/Qwen-Image-2.1-Turbo/transformer
+build/vellum --bench
+make check
+make test
+# With both official processor/tokenizer.json files installed:
+blood test --engine native src/tokenizer/tokenizer_tests.blood --tag models
+```
+
+Optional Safetensors inputs/exports: `latents` is packed `[1, height/16 * width/16, 64]`, `prompt_embeds` is `[1, tokens, 4096]` **before** the language model's final RMSNorm, and `image_pad_mask` marks reference slots before expansion. Optional `prompt_embeds_mask` removes padding. Exports use FP32 and separate positive and negative files. Initial latents replace the seeded noise; exported latents are **denoised**. The first image uses the chosen output path; subsequent files append `-2`, `-3`, etc. Keep the same checkpoint, precision, dimensions, references, cache policy and schedule when comparing seeds.
+
+See [the validation record](PROGRESS.md) for hardware constraints, measured accuracy, timings and coverage limits. This is targeted research software; numerical equivalence to every reference backend and image quality on every quantization have not been established.
