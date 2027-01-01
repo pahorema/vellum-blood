@@ -1,3 +1,5 @@
 Qwen is licensed under the Qwen RESEARCH LICENSE AGREEMENT, Copyright (c) 2026 Hangzhou Tongyi Laboratory Technology Co., Ltd. All Rights Reserved.
 
 Vellum is an independent implementation. Model weights are not distributed in this repository. See QWEN-LICENSE for the model terms.
+
+The interface uses Hanken Grotesk and Newsreader under the SIL Open Font License 1.1 (assets/fonts) and icon geometry from Lucide under the ISC and MIT licenses (assets/LUCIDE-LICENSE).

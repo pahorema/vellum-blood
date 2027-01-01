@@ -86,7 +86,8 @@ priv fn cli(args: [str]) -> u8
 pub fn main() -> u8 {
     provide { std.sys.Host, WorkerHost, ui.WindowHost } {
         let args = std.os.args()
-        if args.is_empty() {
+        // Blood UI's host reads --headless-render FILE [--frames N] by itself.
+        if args.is_empty() || args[0] == "--headless-render" {
             return desktop("/proc/self/exe")
         }
         provide { std.Unsafe } {

@@ -1,11 +1,18 @@
 namespace studio
 
+priv fn desk_is_example(text: str) -> bool {
+    for i in 0..4 { if text == desk_instruction(DeskForm {}, .Example(i)) { return true } }
+    false
+}
+
 priv fn desk_insert_aid(mut s: DeskState, aid: DeskAid) {
     if aid is .Extract | .Remove | .Layer { s.form.rgba = true }
     let instruction = desk_instruction(s.form, aid)
-    desk_append(mut s.prompt, instruction)
-    s.tab = .Compose
-    s.canvas = false
+    // Trying one example after another swaps them; anything typed is kept.
+    if aid is .Example(_) && desk_is_example(s.prompt.doc.text()) { desk_replace(mut s.prompt, move instruction) }
+    else { desk_append(mut s.prompt, instruction) }
+    s.panel = .None
+    s.focus_mode = false
 }
 
 priv fn desk_cancel(mut s: DeskState) needs { std.sys.Fs } {
@@ -14,20 +21,33 @@ priv fn desk_cancel(mut s: DeskState) needs { std.sys.Fs } {
     s.stopping = true
 }
 
+priv fn desk_prompt_id() -> ui.Id {
+    ui.key("studio").child("main").child("body").child("desk").child("dock").child("write").child("page").child("prompt")
+}
+
 priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskMsg>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, WorkerHost } fails { Fault } {
     match move msg {
-        .Tab(tab) => {
-            s.tab = tab
-            if tab == .Models { desk_scan(mut s) }
+        .Panel(panel) => {
+            s.panel = if s.panel == panel { .None } else { panel }
+            s.focus_mode = false
+            if s.panel == .Model { desk_scan(mut s) }
         }
         .Flip(flag) => desk_flip(mut s, flag)
         .Change(field, text) => desk_set(mut s, field, move text)
         .Input(e, grid) => desk_prompt_input(mut s.prompt, move e, grid, s.host)
-        .Insert(aid) => desk_insert_aid(mut s, aid)
+        .Insert(aid) => {
+            desk_insert_aid(mut s, aid)
+            cmds.focus(desk_prompt_id())
+        }
         .ClearPrompt => {
-            s.prompt.selection = ui.doc.Selection { caret: s.prompt.doc.len() }
-            desk_insert(mut s.prompt, "")
+            desk_replace(mut s.prompt, "")
+            s.panel = .None
+            cmds.focus(desk_prompt_id())
+        }
+        .Write => {
+            if s.screen == .Library { desk_settle(mut s) }
+            cmds.focus(desk_prompt_id())
         }
         .Turbo(turbo) => {
             desk_variant(mut s.form, turbo)
@@ -36,30 +56,32 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
         .RemoveAdapter(ix) => { let _ = s.form.adapters.remove(ix) ?? return }
         .Checkpoint(ix) => {
             s.form.transformer = desk_checkpoint(s.form.turbo, ix)
-            if !s.installed[ix] { desk_note(mut s, "Not installed · choose a local path", true) }
-            else { desk_note(mut s, "Selected ${desk_quant(ix)}", false) }
+            if !s.installed[ix] { desk_note(mut s, "${desk_quant(ix)} is not on this computer. Pick a file you have, or download it first.", true) }
         }
         .Preset(resolution) => {
             let ix = desk_selected_ratio(s.form) ?? 0
             desk_size(mut s.form, ix, resolution)
         }
         .Ratio(ix) => {
-            let n = desk_number(s.form.resolution, "Resolution")?
-            if n < 32 || n > 4096 || n % 32 != 0 { fail .Invalid("Use a reference resolution of 32 to 4096, divisible by 32.") }
+            let n = desk_number(s.form.resolution, "Reference detail")?
+            if n < 32 || n > 4096 || n % 32 != 0 { fail .Invalid("Reference detail goes from 32 to 4096, in steps of 32.") }
             desk_size(mut s.form, ix, n)
         }
         .SwapDimensions => {
             let width = std.mem.take(mut s.form.width)
             s.form.width = std.mem.replace(mut s.form.height, move width)
         }
-        .Random => s.form.seed = "${std.sys.Clock.now() % 4294967296}"
-        .Reference(i) => desk_show_ref(mut s, i)
-        .Add => {
-            let path = s.source.trim()
-            desk_add(mut s, path)?
+        .Random => {
+            s.form.seed = "${std.sys.Clock.now() % 4294967296}"
+            s.reseed = false
         }
+        .Count(more) => {
+            let n = std.num.parse_u64(s.form.count.trim()) ?? 1
+            s.form.count = "${if more { n + 1 } else { std.num.max(2, n) - 1 }}"
+        }
+        .Reference(i) => desk_show_ref(mut s, i)
         .Shift(forward) => desk_reorder(mut s, forward)
-        .Remove => desk_remove(mut s)
+        .Remove(ix) => desk_remove(mut s, ix)
         .DetachMask => {
             desk_release(s.host, s.refs[s.selected].mask)
             s.refs[s.selected].mask = DeskPhoto {}
@@ -69,8 +91,10 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
         .StrokeSize(size) => s.thickness = size
         .Draw(ev) => desk_draw_mark(mut s, ev)?
         .Pan(ev) => desk_pan(mut s.lens, ev)
-        .Zoom => {
-            if s.lens.zoom == 8.0 { s.lens = DeskLens {} } else { s.lens.zoom *= 2.0 }
+        .Zoom(inward) => {
+            if inward { s.lens.zoom = std.num.min(8.0, s.lens.zoom * 2.0) }
+            else if s.lens.zoom <= 2.0 { s.lens = DeskLens {} }
+            else { s.lens.zoom /= 2.0 }
         }
         .Fit => s.lens = DeskLens {}
         .Undo(redo) => desk_undo(mut s, redo)?
@@ -84,7 +108,6 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
             let dir = std.path.parent(s.browser.dir) ?? "/"
             desk_open_folder(mut s.browser, dir)?
         }
-        .Home => desk_open_folder(mut s.browser, std.sys.Env.var("HOME") ?? ".")?
         .Go => {
             let path = s.browser.address.trim()
             desk_go(mut s, path)?
@@ -95,12 +118,17 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
             desk_choose(mut s, path)?
         }
         .Page(ix) => s.browser.page = ix
-        .HistoryPage(ix) => s.history_page = ix
+        .LibraryPage(ix) => s.library_page = ix
+        .Thumbnail => desk_next_thumbnail(mut s)
+        .Print => desk_next_print(mut s)
         .View(screen) => {
-            s.screen = screen
-            s.lens = DeskLens {}
+            s.focus_mode = false
+            if screen == .Library && s.screen == .Library { desk_settle(mut s) } else { desk_look(mut s, screen) }
         }
-        .Record(ix) => desk_open_result(mut s, ix, 0)?
+        .Record(ix) => {
+            desk_open_result(mut s, ix, 0)?
+            if s.ready { desk_note(mut s, "", false) }
+        }
         .Image(ix) => {
             let current = s.record
             desk_open_result(mut s, current, ix)?
@@ -109,13 +137,17 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
         .Reuse => {
             let path = s.output.path.clone()
             desk_add(mut s, path)?
+            cmds.focus(desk_prompt_id())
         }
         .CopyPath => {
-            let path = if s.screen == .Reference { s.refs[s.selected].image.path.clone() } else { s.output.path.clone() }
+            let path = s.output.path.clone()
             if !ui.engine.host_clipboard_write(s.host, std.path.resolve(path) ?? path.clone()) { fail .Invalid("Could not access the clipboard.") }
-            desk_note(mut s, "Copied image path", false)
+            desk_note(mut s, "File path copied", false)
         }
-        .Generate => desk_generate(mut s, false)?
+        .Generate => {
+            s.panel = .None
+            desk_generate(mut s, false)?
+        }
         .Replace => desk_generate(mut s, true)?
         .Stop => desk_cancel(mut s)
         .Tick => {
@@ -124,6 +156,7 @@ priv fn desk_handle(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
             if s.folder.is_empty() && s.modal == .Exit { s.modal = .None }
         }
         .Detail => s.modal = .Detail
+        .ClearNote => desk_note(mut s, "", false)
         .Dismiss => s.modal = .None
         .Close => if s.folder.is_empty() { cmds.quit() } else { s.modal = .Exit }
         .StopAndClose => {
@@ -142,19 +175,38 @@ priv fn desk_update(mut s: DeskState, move msg: DeskMsg, mut cmds: ui.Cmds<DeskM
 
 priv fn desk_window(s: DeskState, mut sh: ui.app.Shell<u64, DeskMsg>) {
     sh.window_with(1, "Vellum", ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.Size { w: 1240.0, h: 850.0 }, min: .Some(ui.Size { w: 420.0, h: 540.0 }) }
-        capacity: 768
+        kind: .Standard { initial_size: ui.Size { w: 1280.0, h: 880.0 }, min: .Some(ui.Size { w: 420.0, h: 560.0 }) }
+        capacity: 1024
     })
     sh.on_close(.Close)
     sh.on_quit(.Close)
     if s.host == 0 { sh.frame() }
     if !s.folder.is_empty() { sh.every("renderer", std.time.millis(350), .Tick) }
+    if s.printed < 4 { sh.every("prints", std.time.millis(20), .Print) }
+    else if desk_wanted(s).is_some() { sh.every("thumbnails", std.time.millis(30), .Thumbnail) }
+    if !s.note.is_empty() && !s.bad && !s.ready { sh.every("note-${s.note_id}", std.time.millis(4500), .ClearNote) }
+}
+
+priv fn desk_start(executable: str) -> DeskState needs { std.sys.Fs } {
+    let state = DeskState { executable: executable.clone(), history: desk_history_load() }
+    for _i in 0..state.history.len() { state.thumbnails.push(DeskPhoto {}) }
+    move state
+}
+
+priv fn desk_fonts(mut runner: ui.app.Runner<u64, DeskMsg>, executable: str) needs { std.sys.Fs, ui.WindowHost } {
+    let dir = std.path.join(desk_assets(executable), "fonts")
+    let files: [(u8, str); 4] = [
+        (DESK_BODY, "HankenGrotesk-Regular.ttf"), (DESK_MEDIUM, "HankenGrotesk-Medium.ttf")
+        (DESK_BOLD, "HankenGrotesk-SemiBold.ttf"), (DESK_SERIF, "Newsreader72pt-Regular.ttf")
+    ]
+    for (face, file) in files { runner.font(face, std.path.join(dir, file)) }
 }
 
 pub fn desktop(executable: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, WorkerHost } {
-    let state = DeskState { executable: executable.clone(), history: desk_history_load() }
+    let state = desk_start(executable)
     let runner = ui.app.Runner.open<u64, DeskMsg>()
     defer runner.close()
+    desk_fonts(mut runner, executable)
     while !runner.should_exit() {
         let open = runner.next(mut state, desk_window,
             { _id, s, mut view => desk_view(s, mut view) },
@@ -164,9 +216,8 @@ pub fn desktop(executable: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.P
         if state.host == 0 {
             state.host = runner.window_handle(1)
             if state.host == 0 { return 2 }
-            if (try desk_upload(state.host, desk_print(1200, 900))) is .Ok(id) { state.print = id }
-            else { desk_note(mut state, "The window could not upload the welcome image.", true) }
             state.grid = desk_upload(state.host, desk_checker()) ?? ui.ImageId.none()
+            let _ = runner.send(mut state, 1, .Write, { mut s, move msg, mut cmds => desk_update(mut s, move msg, mut cmds) })
             runner.invalidate(1)
         }
     }

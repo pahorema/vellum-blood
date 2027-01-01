@@ -48,6 +48,10 @@ priv struct DeskPhoto {
     width: u64 = 0
     height: u64 = 0
     texture: ui.ImageId = ui.ImageId.none()
+    // The glow this picture casts behind the interface.
+    light: ui.ImageId = ui.ImageId.none()
+    // A thumbnail that was attempted, so a missing file is not decoded again every turn.
+    tried: bool = false
 }
 
 priv struct DeskRef {

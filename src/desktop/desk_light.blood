@@ -1,0 +1,134 @@
+namespace studio
+
+// The open picture lights the table it lies on. The renderer has no backdrop blur on Linux,
+// so the light is a smooth texture made once per picture: translucent sheets over it read
+// as frosted without sampling the frame.
+priv const DESK_LIGHT_W: u64 = 192
+priv const DESK_LIGHT_H: u64 = 128
+
+priv fn desk_add_tint(a: DeskTint, b: DeskTint, k: f32) -> DeskTint {
+    DeskTint { r: a.r + b.r * k, g: a.g + b.g * k, b: a.b + b.b * k }
+}
+
+// 12 × 8 cell averages from a fixed number of samples, whatever the picture's size.
+priv fn desk_cells(p: Pixels) -> [DeskTint; 96] {
+    let cells = [DeskTint { r: 0.0, g: 0.0, b: 0.0 }; 96]
+    for j in 0..128 {
+        for i in 0..192 {
+            let at = 4 * ((j * p.height / 128) * p.width + i * p.width / 192)
+            let k = p.rgba[at + 3].to_f32() / 65280.0
+            let ix = (j / 16) * 12 + i / 16
+            cells[ix] = desk_add_tint(cells[ix], DeskTint { r: p.rgba[at].to_f32(), g: p.rgba[at + 1].to_f32(), b: p.rgba[at + 2].to_f32() }, k)
+        }
+    }
+    cells
+}
+
+// Uniform cubic B-spline: no visible cell edges, even stretched over a whole window.
+priv fn desk_spline(t: f32) -> [f32; 4] {
+    let s = 1.0 - t
+    [s * s * s / 6.0, (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0, (3.0 * s * s * s - 6.0 * s * s + 4.0) / 6.0, t * t * t / 6.0]
+}
+
+priv fn desk_light(p: Pixels) -> Pixels {
+    let cells = desk_cells(p)
+    let peak: f32 = 110.0
+    for c in cells { peak = std.num.max(peak, std.num.max(c.r, std.num.max(c.g, c.b))) }
+    let gain = 74.0 / peak
+    let out = Pixels { width: DESK_LIGHT_W, height: DESK_LIGHT_H, rgba: Vec.filled<u8>(DESK_LIGHT_W * DESK_LIGHT_H * 4, 255) }
+    let seed: u32 = 20261
+    for y in 0..DESK_LIGHT_H {
+        let fy = (y.to_f32() + 0.5) / 16.0 + 0.5
+        let wy = desk_spline(fy - std.f32.floor(fy))
+        let dy = (y.to_f32() / 128.0 - 0.42) / 0.5
+        for x in 0..DESK_LIGHT_W {
+            let fx = (x.to_f32() + 0.5) / 16.0 + 0.5
+            let wx = desk_spline(fx - std.f32.floor(fx))
+            let color = DeskTint { r: 0.0, g: 0.0, b: 0.0 }
+            for j in 0..4 {
+                let row = std.num.clamp(fy.to_u64() + j, 2, 9) - 2
+                for i in 0..4 {
+                    let col = std.num.clamp(fx.to_u64() + i, 2, 13) - 2
+                    color = desk_add_tint(color, cells[row * 12 + col], wx[i] * wy[j])
+                }
+            }
+            let gray = 0.3 * color.r + 0.55 * color.g + 0.15 * color.b
+            let dx = (x.to_f32() / 192.0 - 0.5) / 0.56
+            let fall = gain * std.f32.exp(-0.9 * (dx * dx + dy * dy))
+            // Noise hides 8-bit steps in gradients this dark and this wide.
+            let grain = desk_noise(mut seed) - 0.5
+            let k = 4 * (y * DESK_LIGHT_W + x)
+            out.rgba[k] = desk_channel(12.5 + grain + fall * (gray + 1.35 * (color.r - gray)))
+            out.rgba[k + 1] = desk_channel(12.5 + grain + fall * (gray + 1.35 * (color.g - gray)))
+            out.rgba[k + 2] = desk_channel(13.5 + grain + fall * (gray + 1.35 * (color.b - gray)))
+        }
+    }
+    move out
+}
+
+// A print lying askew on the table. Linux has no rotated layers, so the angle, the paper
+// margin and the soft shadow are part of the texture.
+priv const DESK_PRINT_W: u64 = 760
+priv const DESK_PRINT_H: u64 = 640
+
+priv fn desk_tilt(art: Pixels, degrees: f32) -> Pixels {
+    let out = Pixels { width: DESK_PRINT_W, height: DESK_PRINT_H, rgba: Vec.filled<u8>(DESK_PRINT_W * DESK_PRINT_H * 4, 0) }
+    let angle = degrees * 0.01745329
+    let cos = std.f32.cos(angle)
+    let sin = std.f32.sin(angle)
+    let margin: f32 = 14.0
+    let hw = art.width.to_f32() * 0.5 + margin
+    let hh = art.height.to_f32() * 0.5 + margin
+    for y in 0..DESK_PRINT_H {
+        let py = y.to_f32() + 0.5 - DESK_PRINT_H.to_f32() * 0.5
+        for x in 0..DESK_PRINT_W {
+            let px = x.to_f32() + 0.5 - DESK_PRINT_W.to_f32() * 0.5
+            let u = px * cos + py * sin
+            let t = py * cos - px * sin
+            let cover = std.num.clamp(0.5 - std.num.max(u.abs() - hw, t.abs() - hh), 0.0, 1.0)
+            let sx = std.num.max(0.0, u.abs() - hw + 26.0)
+            let sy = std.num.max(0.0, (t - 16.0).abs() - hh + 26.0)
+            let depth = std.num.clamp(1.0 - std.f32.sqrt(sx * sx + sy * sy) / 52.0, 0.0, 1.0)
+            let shade = 0.62 * depth * depth * (3.0 - 2.0 * depth)
+            let alpha = cover + shade * (1.0 - cover)
+            if alpha <= 0.0 { continue }
+            let color = DeskTint { r: 244.0, g: 240.0, b: 231.0 }
+            let inside = std.num.clamp(0.5 - std.num.max(u.abs() - hw + margin, t.abs() - hh + margin), 0.0, 1.0)
+            if inside > 0.0 {
+                let ax = std.num.clamp(u + hw - margin, 0.0, art.width.to_f32() - 1.01)
+                let ay = std.num.clamp(t + hh - margin, 0.0, art.height.to_f32() - 1.01)
+                let fx = ax - std.f32.floor(ax)
+                let fy = ay - std.f32.floor(ay)
+                let at = 4 * (ay.to_u64() * art.width + ax.to_u64())
+                let mix: [f32; 3] = [0.0; 3]
+                for c in 0..3 {
+                    let top = art.rgba[at + c].to_f32() * (1.0 - fx) + art.rgba[at + 4 + c].to_f32() * fx
+                    let low = at + 4 * art.width + c
+                    mix[c] = top * (1.0 - fy) + (art.rgba[low].to_f32() * (1.0 - fx) + art.rgba[low + 4].to_f32() * fx) * fy
+                }
+                color = desk_mix(color, DeskTint { r: mix[0], g: mix[1], b: mix[2] }, inside)
+            }
+            let k = 4 * (y * DESK_PRINT_W + x)
+            let ink = cover / alpha
+            out.rgba[k] = desk_channel(color.r * ink)
+            out.rgba[k + 1] = desk_channel(color.g * ink)
+            out.rgba[k + 2] = desk_channel(color.b * ink)
+            out.rgba[k + 3] = desk_channel(alpha * 255.0)
+        }
+    }
+    move out
+}
+
+// An exit ghost would be painted over the whole interface, so every light that may be needed
+// stays declared at the bottom and only its opacity moves.
+priv fn desk_ambient(mut v: ui.View<DeskMsg>, s: DeskState, now: ui.ImageId, w: f32, h: f32) {
+    let lights: Vec<ui.ImageId> = [s.retired.light, s.output.light]
+    for light in s.lights { lights.push(light) }
+    for ref in s.refs { lights.push(ref.image.light) }
+    for light in lights {
+        if light.is_none() { continue }
+        let style = v.style(ui.Style { opacity: if light == now { 1.0 } else { 0.0 }, animate: true, fade_enter: true })
+        v.image_styled("light-${light.raw}", ui.Size { w, h }, light, style)
+        v.decorative()
+    }
+}

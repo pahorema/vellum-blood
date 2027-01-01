@@ -1,0 +1,126 @@
+namespace studio
+
+// Past renders: a strip beside the stage and a searchable wall of all of them.
+priv fn desk_ring(mut c: ui.canvas.Ctx, size: f32, fraction: f32) {
+    let center = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+    c.arc(center, size * 0.42, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 3.0, ink: desk_veil(0.16) })
+    if fraction > 0.0 {
+        c.arc(center, size * 0.42, -1.5707963, -1.5707963 + 6.2831853 * fraction, ui.canvas.StrokeStyle { width: 3.0, ink: desk_c(DESK_APRICOT), caps: ui.CAP_ROUND })
+    }
+}
+
+priv fn desk_cover(mut v: ui.View<DeskMsg>, thumb: DeskPhoto, side: f32) {
+    if thumb.texture.is_none() {
+        v.row("blank", ui.Box { w: desk_fixed(side), h: desk_fixed(side), align: .Center, justify: .Center }) { mut v =>
+            if thumb.tried { desk_icon(mut v, .Picture, DESK_FAINT) }
+        }
+        return
+    }
+    // Fill the square from the centre. The holder is narrower than the image it centres.
+    let w = thumb.width.to_f32()
+    let h = thumb.height.to_f32()
+    let scale = side / std.num.min(w, h)
+    let size = ui.Size { w: w * scale, h: h * scale }
+    v.col("cover", ui.Box { w: desk_fixed(side), h: desk_fixed(side), align: .Center, justify: .Center }) { mut v =>
+        v.row("lane", ui.Box { w: desk_fixed(size.w), h: desk_fixed(side), align: .Center }) { mut v =>
+            let arrive = v.style(ui.Style { fade_enter: true })
+            v.image_styled("image", size, thumb.texture, arrive)
+        }
+    }
+}
+
+priv fn desk_tile(mut v: ui.View<DeskMsg>, s: DeskState, ix: u64, side: f32) {
+    let on = s.screen == .Output && s.record == ix
+    let ring = v.style(ui.Style {
+        radius: 14.0, border_w: 2.0, border: .Some(if on { desk_c(DESK_PAPER) } else { ui.Color.clear() }), hover_border: .Some(desk_veil(0.4))
+        pad: ui.Insets.all(4.0)
+    })
+    v.col_ix(ix, ui.Box { w: desk_fixed(side + 8.0), h: desk_fixed(side + 8.0), style: ring }) { mut v =>
+        let frame = v.style(ui.Style { radius: 10.0, clip_children: true, bg: .Some(desk_veil(0.06)) })
+        v.stack("frame", ui.Box { w: desk_fixed(side), h: desk_fixed(side), style: frame }) { mut v => desk_cover(mut v, s.thumbnails[ix], side) }
+    }
+    v.on_click(.Record(ix))
+    v.describe_label("Open render: ${desk_ellipsis(s.history[ix].prompt, 80)}")
+    v.describe_radio(on)
+}
+
+priv const DESK_STRIP_W: f32 = 80.0
+
+priv fn desk_strip(mut v: ui.View<DeskMsg>, s: DeskState) {
+    let glass = v.style(desk_glass(20.0))
+    v.col("strip", ui.Box { w: desk_fixed(DESK_STRIP_W), h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets { top: 10.0, bottom: 4.0 }, style: glass }) { mut v =>
+        desk_icon_button(mut v, "all", "All renders · Ctrl L", .Library, if s.screen == .Library { .Picked } else { .Quiet }, .View(.Library), .Below, 40.0)
+        v.scroll("recent", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 2.0, bottom: 8.0 } }) { mut v =>
+            if !s.folder.is_empty() {
+                let style = v.style(ui.Style {
+                    radius: 14.0, border_w: 2.0, border: .Some(if s.screen == .Pending { desk_c(DESK_PAPER) } else { ui.Color.clear() }), hover_border: .Some(desk_veil(0.4)), fade_enter: true
+                })
+                v.row("pending", ui.Box { w: desk_fixed(64.0), h: desk_fixed(64.0), align: .Center, justify: .Center, style }) { mut v =>
+                    v.canvas_static("ring", ui.Size { w: 40.0, h: 40.0 }) { mut c => desk_ring(mut c, 40.0, s.fraction) }
+                }
+                v.on_click(.View(.Pending))
+                v.describe_label("Show the render in progress")
+            }
+            let n = s.history.len()
+            for i in 0..std.num.min(n, DESK_STRIP) { desk_tile(mut v, s, n - 1 - i, 56.0) }
+        }
+    }
+}
+
+priv fn desk_card(mut v: ui.View<DeskMsg>, s: DeskState, ix: u64, side: f32) {
+    let entry: view DeskRecord = s.history[ix]
+    let style = v.style(ui.Style { radius: 16.0, hover_bg: .Some(desk_veil(0.07)), pad: ui.Insets.all(6.0) })
+    v.col_ix(ix, ui.Box { w: desk_fixed(side), gap: 8.0, style }) { mut v =>
+        let image = side - 12.0
+        let frame = v.style(ui.Style { radius: 11.0, clip_children: true, bg: .Some(desk_veil(0.06)) })
+        v.stack("frame", ui.Box { w: desk_fixed(image), h: desk_fixed(image), style: frame }) { mut v => desk_cover(mut v, s.thumbnails[ix], image) }
+        let clip = v.style(ui.Style { clip_children: true, pad: ui.Insets { left: 4.0, right: 4.0, bottom: 4.0 } })
+        v.col("text", ui.Box { h: desk_fixed(40.0), gap: 3.0, style: clip }) { mut v =>
+            let text = entry.prompt.replace("\n", " ")
+            desk_label(mut v, if text.is_empty() { "Prompt embeddings" } else { desk_ellipsis(text, (image / 7.4).to_u64()) }, 13.0, DESK_MEDIUM, DESK_TEXT)
+            let n = output_count(entry.job)
+            let day: view str = entry.date[0..std.num.min(10, entry.date.len())]
+            desk_label(mut v, if n > 1 { "$day  ·  $n images" } else { day.to_owned() }, 12.0, DESK_BODY, DESK_SOFT)
+        }
+    }
+    v.on_click(.Record(ix))
+    v.describe_label("Open render: ${desk_ellipsis(entry.prompt, 80)}")
+}
+
+priv fn desk_library_view(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
+    let hits = desk_library(s)
+    let pages = std.num.max(1, (hits.len() + DESK_PAGE - 1) / DESK_PAGE)
+    v.col("library", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        v.row("head", ui.Box { h: desk_fixed(44.0), align: .Center, gap: 10.0 }) { mut v =>
+            desk_label(mut v, "Renders", 32.0, DESK_SERIF, DESK_TEXT)
+            v.describe_heading()
+            v.space()
+            if pages > 1 {
+                if s.library_page > 0 { desk_icon_button(mut v, "newer", "Newer", .Left, .Soft, .LibraryPage(s.library_page - 1)) }
+                desk_sub(mut v, "${s.library_page + 1} of $pages")
+                if s.library_page + 1 < pages { desk_icon_button(mut v, "older", "Older", .Right, .Soft, .LibraryPage(s.library_page + 1)) }
+            }
+            if !s.history.is_empty() {
+                v.col("find", ui.Box { w: desk_fixed(std.num.min(240.0, room * 0.45)) }) { mut v => desk_field(mut v, "text", "Search prompts", s.find, .Find) }
+            }
+        }
+        if hits.is_empty() {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+                desk_label(mut v, if s.history.is_empty() { "Finished renders will hang here" } else { "No prompt matches “${desk_ellipsis(s.find, 24)}”" }, 15.0, DESK_BODY, DESK_SOFT)
+                if s.history.is_empty() { desk_button(mut v, "write", "Write a prompt", .Hug, 40.0, .Paper, .Write) }
+            }
+            return
+        }
+        v.scroll("wall-${s.library_page}", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+            let cols = std.num.max(2.0, (room + 10.0) / 206.0).to_u64()
+            let side = (room - 10.0 * (cols - 1).to_f32()) / cols.to_f32()
+            let start = s.library_page * DESK_PAGE
+            let end = std.num.min(hits.len(), start + DESK_PAGE)
+            for row in 0..(end - start + cols - 1) / cols {
+                v.row_ix(row, ui.Box { gap: 10.0 }) { mut v =>
+                    for i in start + row * cols..std.num.min(end, start + (row + 1) * cols) { desk_card(mut v, s, hits[i], side) }
+                }
+            }
+        }
+    }
+}

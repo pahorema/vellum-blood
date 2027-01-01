@@ -1,10 +1,12 @@
 namespace studio
 
+// What the stage shows. Every view is reached by clicking its thumbnail, not a tab.
 @derive(Copy, Eq)
-priv enum DeskTab { Compose, Sampling, Models, History }
+priv enum DeskView { Welcome, Reference, Output, Pending, Library }
 
+// Settings open above the control that summarises them.
 @derive(Copy, Eq)
-priv enum DeskView { Welcome, Reference, Output }
+priv enum DeskPanel { None, Canvas, Model, Tuning, Output, Helpers }
 
 @derive(Copy, Eq)
 priv enum DeskPick { Reference, Mask, Model, Checkpoint, Embeddings, NegativeEmbeddings, Latents, Folder, Adapter }
@@ -13,15 +15,16 @@ priv enum DeskPick { Reference, Mask, Model, Checkpoint, Embeddings, NegativeEmb
 priv enum DeskModal { None, Files, Detail, Exit, Overwrite }
 
 @derive(Copy, Eq)
-priv enum DeskFlag { Rgba, Cache, SaveLatents, SaveEmbeddings, Aids, Canvas, Expanded, Markup, Checker, Hidden, PromptBatch }
+priv enum DeskFlag { Rgba, Cache, SaveLatents, SaveEmbeddings, Markup, Checker, Hidden, PromptBatch, Focus, Advanced, Reseed }
 
 priv enum DeskMsg {
-    Tab(DeskTab)
+    Panel(DeskPanel)
     Flip(DeskFlag)
     Change(DeskField, str)
     Input(ui.InputEvent, DeskGrid)
     Insert(DeskAid)
     ClearPrompt
+    Write
     Turbo(bool)
     Checkpoint(u64)
     RemoveAdapter(u64)
@@ -29,29 +32,30 @@ priv enum DeskMsg {
     Ratio(u64)
     SwapDimensions
     Random
+    Count(bool)
     Reference(u64)
-    Add
     Shift(bool)
-    Remove
+    Remove(u64)
     DetachMask
     Tool(DeskTool)
     Ink(DeskInk)
     StrokeSize(f32)
     Draw(ui.DragEvent)
     Pan(ui.DragEvent)
-    Zoom
+    Zoom(bool)
     Fit
     Undo(bool)
     ClearMarks
     Pick(DeskPick)
     Open(str)
     Parent
-    Home
     Go
     Choose(str)
     UseFolder
     Page(u64)
-    HistoryPage(u64)
+    LibraryPage(u64)
+    Thumbnail
+    Print
     View(DeskView)
     Record(u64)
     Image(u64)
@@ -63,10 +67,17 @@ priv enum DeskMsg {
     Stop
     Tick
     Detail
+    ClearNote
     Dismiss
     Close
     StopAndClose
     Fullscreen
+}
+
+priv struct DeskPlace {
+    name: str
+    path: str
+    icon: DeskIcon
 }
 
 priv struct DeskBrowser {
@@ -75,6 +86,7 @@ priv struct DeskBrowser {
     address: str = "."
     search: str = ""
     items: Vec<std.sys.DirEntry> = []
+    places: Vec<DeskPlace> = []
     hidden: bool = false
     page: u64 = 0
     error: str = ""
@@ -125,28 +137,34 @@ priv struct DeskState {
     host: u64 = 0
     screen: DeskView = .Welcome
     lens: DeskLens = DeskLens {}
-    tab: DeskTab = .Compose
+    panel: DeskPanel = .None
     modal: DeskModal = .None
     browser: DeskBrowser = DeskBrowser {}
     form: DeskForm = DeskForm {}
     installed: [bool; 13] = [false; 13]
     prompt: DeskPrompt = DeskPrompt {}
-    aids: bool = false
-    expanded: bool = false
-    canvas: bool = false
+    reseed: bool = true
+    advanced: bool = false
+    focus_mode: bool = false
     checker: bool = true
     markup: bool = false
     tool: DeskTool = .Circle
     ink: DeskInk = .Red
     thickness: f32 = 12.0
-    source: str = ""
     refs: Vec<DeskRef> = []
     selected: u64 = 0
-    print: ui.ImageId = ui.ImageId.none()
+    prints: [ui.ImageId; 4] = [ui.ImageId.none(); 4]
+    lights: [ui.ImageId; 4] = [ui.ImageId.none(); 4]
+    printed: u64 = 0
     grid: ui.ImageId = ui.ImageId.none()
     output: DeskPhoto = DeskPhoto {}
+    // Held until the next picture opens, so its light can fade instead of cutting out.
+    retired: DeskPhoto = DeskPhoto {}
     history: Vec<DeskRecord> = []
-    history_page: u64 = 0
+    // One per history entry, filled in the background.
+    thumbnails: Vec<DeskPhoto> = []
+    find: str = ""
+    library_page: u64 = 0
     record: u64 = 0
     index: u64 = 0
     pending: DeskRecord = DeskRecord { job: Job {}, date: "" }
@@ -154,11 +172,15 @@ priv struct DeskState {
     progress: str = ""
     fraction: f32 = 0.0
     note: str = ""
+    note_id: u64 = 0
     bad: bool = false
+    ready: bool = false
     stopping: bool = false
     closing: bool = false
     started: u64 = 0
+    denoising: u64 = 0
     elapsed: u64 = 0
+    remaining: u64 = 0
 }
 
 priv fn desk_set(mut s: DeskState, field: DeskField, move value: str) {
@@ -166,10 +188,12 @@ priv fn desk_set(mut s: DeskState, field: DeskField, move value: str) {
         .Negative => s.form.negative = move value
         .Checkpoint => s.form.transformer = move value
         .Model => s.form.model = move value
-        .Source => s.source = move value
         .Output => s.form.output = move value
         .Steps => s.form.steps = move value
-        .Seed => s.form.seed = move value
+        .Seed => {
+            s.form.seed = move value
+            s.reseed = false
+        }
         .Count => s.form.count = move value
         .Width => s.form.width = move value
         .Height => s.form.height = move value
@@ -184,6 +208,10 @@ priv fn desk_set(mut s: DeskState, field: DeskField, move value: str) {
             s.browser.search = move value
             s.browser.page = 0
         }
+        .Find => {
+            s.find = move value
+            s.library_page = 0
+        }
         .Lettering => s.form.lettering = move value
         .Style => s.form.style = move value
         .Strength(i) => s.form.adapters[i].scale = move value
@@ -197,11 +225,14 @@ priv fn desk_flip(mut s: DeskState, flag: DeskFlag) {
         .Cache => s.form.cache = !s.form.cache
         .SaveLatents => s.form.save_latents = !s.form.save_latents
         .SaveEmbeddings => s.form.save_embeddings = !s.form.save_embeddings
-        .Aids => s.aids = !s.aids
-        .Expanded => s.expanded = !s.expanded
-        .Canvas => s.canvas = !s.canvas
+        .Reseed => s.reseed = !s.reseed
+        .Advanced => s.advanced = !s.advanced
         .Checker => s.checker = !s.checker
         .Markup => s.markup = !s.markup
+        .Focus => {
+            s.focus_mode = !s.focus_mode
+            s.panel = .None
+        }
         .Hidden => {
             s.browser.hidden = !s.browser.hidden
             s.browser.page = 0
@@ -214,15 +245,27 @@ priv fn desk_note(mut s: DeskState, move message: str, bad: bool) {
         s.browser.error = move message
     } else {
         s.note = move message
+        s.note_id += 1
         s.bad = bad
+        s.ready = false
     }
+}
+
+priv fn desk_look(mut s: DeskState, screen: DeskView) {
+    s.screen = screen
+    s.lens = DeskLens {}
+    s.panel = .None
+    if screen != .Reference { s.markup = false }
+}
+
+// Where to return when the current view has nothing left to show.
+priv fn desk_settle(mut s: DeskState) {
+    desk_look(mut s, if !s.output.path.is_empty() { .Output } else if !s.refs.is_empty() { .Reference } else { .Welcome })
 }
 
 priv fn desk_show_ref(mut s: DeskState, ix: u64) {
     s.selected = ix
-    s.screen = .Reference
-    s.lens = DeskLens {}
-    s.canvas = true
+    desk_look(mut s, .Reference)
 }
 
 priv fn desk_reorder(mut s: DeskState, forward: bool) {

@@ -1,0 +1,306 @@
+namespace studio
+
+priv fn desk_head(mut v: ui.View<DeskMsg>, title: str, detail: str) {
+    v.row("head", ui.Box { h: desk_fixed(24.0), align: .Center }) { mut v =>
+        desk_title(mut v, title)
+        v.space()
+        desk_sub(mut v, detail)
+    }
+}
+
+priv fn desk_ratio_button(mut v: ui.View<DeskMsg>, ix: u64, selected: bool, width: f32) {
+    let (name, w, h) = desk_ratio(ix)
+    let (style, _) = desk_tone(mut v, if selected { .Picked } else { .Quiet }, 9.0)
+    v.row(name, ui.Box { w: desk_fixed(width), h: desk_fixed(30.0), gap: 9.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style }) { mut v =>
+        let ink = if selected { DESK_TEXT } else { DESK_SOFT }
+        if ix == 7 { desk_icon_at(mut v, .Picture, 16.0, ink) } else { desk_ratio_shape(mut v, w.to_f32(), h.to_f32(), 16.0, ink) }
+        desk_label(mut v, name, 13.5, DESK_MEDIUM, ink)
+    }
+    v.on_click(.Ratio(ix))
+    v.describe_label(if ix == 7 { "Match the last reference" } else { name.clone() })
+    v.describe_radio(selected)
+}
+
+priv fn desk_canvas_panel(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
+    let f: view DeskForm = s.form
+    let selected = desk_selected_ratio(f)
+    let w = (std.num.parse_f64(f.width) ?? 0.0).to_f32()
+    let h = (std.num.parse_f64(f.height) ?? 0.0).to_f32()
+    let known = w >= 1.0 && h >= 1.0
+    desk_head(mut v, "Canvas", if known { "${desk_ellipsis(f.width, 5)} × ${desk_ellipsis(f.height, 5)}  ·  ${std.f32.round(w * h / 100000.0) / 10.0} MP" } else { "Automatic" })
+    v.row("shape", ui.Box { gap: 14.0 }) { mut v =>
+        let well = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.34)), radius: 14.0 })
+        v.col("preview", ui.Box { w: desk_fixed(132.0), h: desk_fixed(132.0), align: .Center, justify: .Center, style: well }) { mut v =>
+            let size = desk_fit(if known { w } else { 1.0 }, if known { h } else { 1.0 }, 92.0, 92.0)
+            let sheet = v.style(ui.Style {
+                gradient: .Some(ui.Gradient { from: desk_c(DESK_APRICOT), to: desk_c(DESK_IRIS) }), radius: 4.0, opacity: if known { 1.0 } else { 0.3 }
+            })
+            v.rect("sheet", ui.Box { w: desk_fixed(size.w), h: desk_fixed(size.h), style: sheet })
+            v.spring_size()
+            v.decorative()
+        }
+        let cell = (width - 146.0 - 4.0) * 0.5
+        v.col("ratios", ui.Box { gap: 4.0 }) { mut v =>
+            for row in 0..4 {
+                v.row_ix(row, ui.Box { gap: 4.0 }) { mut v =>
+                    for ix in [row, row + 4] { desk_ratio_button(mut v, ix, selected == .Some(ix), cell) }
+                }
+            }
+        }
+    }
+    let levels: [u64; 4] = [512, 1024, 1536, 2048]
+    let level: Option<u64> = .None
+    for i in 0..4 { if f.resolution == "${levels[i]}" { level = .Some(i) } }
+    desk_segments(mut v, "level", ["512", "1024", "1536", "2K"], level, width) { i => .Preset(levels[i]) }
+    if selected == .Some(7) {
+        desk_copy(mut v, "auto", "Follows the proportions of the last reference, or a square without one.", DESK_SOFT)
+    } else {
+        v.row("sides", ui.Box { gap: 8.0, align: .End }) { mut v =>
+            desk_labeled(mut v, "width", "Width", "px", .Width, f.width)
+            desk_icon_button(mut v, "swap", "Swap sides", .Swap, .Soft, .SwapDimensions, .Above, 36.0)
+            desk_labeled(mut v, "height", "Height", "px", .Height, f.height)
+        }
+    }
+    if !s.refs.is_empty() {
+        desk_labeled(mut v, "detail", "Reference detail · 32 to 4096 in steps of 32", "1024", .Resolution, f.resolution)
+    }
+    desk_toggle(mut v, "rgba", "Transparent background", f.rgba, .Rgba)
+}
+
+priv fn desk_variant_card(mut v: ui.View<DeskMsg>, key: str, title: str, detail: str, icon: DeskIcon, on: bool, width: f32, turbo: bool) {
+    let style = v.style(ui.Style {
+        bg: .Some(desk_veil(if on { 0.14 } else { 0.05 })), hover_bg: .Some(desk_veil(0.16)), radius: 14.0
+        border_w: 1.5, border: .Some(if on { desk_c(DESK_PAPER) } else { ui.Color.clear() })
+    })
+    v.row(key, ui.Box { w: desk_fixed(width), h: desk_fixed(62.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0), style }) { mut v =>
+        desk_icon_at(mut v, icon, 20.0, if on { DESK_APRICOT } else { DESK_SOFT })
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            desk_label(mut v, title, 14.0, DESK_BOLD, DESK_TEXT)
+            desk_label(mut v, detail, 12.5, DESK_BODY, DESK_SOFT)
+        }
+    }
+    v.on_click(.Turbo(turbo))
+    v.describe_label("$title, $detail")
+    v.describe_radio(on)
+}
+
+priv fn desk_weight_button(mut v: ui.View<DeskMsg>, s: DeskState, i: u64, width: f32) {
+    let label = desk_quant(i)
+    let on = s.form.transformer == desk_checkpoint(s.form.turbo, i)
+    let (style, _) = desk_tone(mut v, if on { .Picked } else { .Quiet }, 9.0)
+    v.row(label, ui.Box { w: desk_fixed(width), h: desk_fixed(32.0), align: .Center, justify: .Center, gap: 7.0, style }) { mut v =>
+        if s.installed[i] {
+            let dot = v.style(ui.Style { bg: .Some(desk_c(DESK_MINT)), corners: .Circle })
+            v.rect("installed", ui.Box { w: desk_fixed(6.0), h: desk_fixed(6.0), style: dot })
+        }
+        desk_label(mut v, label, 13.0, DESK_MEDIUM, if on { DESK_TEXT } else if s.installed[i] { DESK_TEXT } else { DESK_FAINT })
+    }
+    v.on_click(.Checkpoint(i))
+    v.describe_label(if s.installed[i] { "$label, on this computer" } else { "$label, not installed" })
+    v.describe_radio(on)
+}
+
+priv fn desk_model_panel(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
+    let f: view DeskForm = s.form
+    desk_head(mut v, "Model", "Qwen-Image 2.1")
+    v.row("variant", ui.Box { gap: 8.0 }) { mut v =>
+        desk_variant_card(mut v, "turbo", "Turbo", "8 steps, fast", .Bolt, f.turbo, (width - 8.0) * 0.5, true)
+        desk_variant_card(mut v, "standard", "Standard", "40 steps, guidance", .Layers, !f.turbo, (width - 8.0) * 0.5, false)
+    }
+    v.col("weights", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("label", ui.Box { h: desk_fixed(24.0), align: .Center, gap: 7.0 }) { mut v =>
+            desk_sub(mut v, "Precision")
+            v.space()
+            let dot = v.style(ui.Style { bg: .Some(desk_c(DESK_MINT)), corners: .Circle })
+            v.rect("dot", ui.Box { w: desk_fixed(6.0), h: desk_fixed(6.0), style: dot })
+            desk_sub(mut v, "On this computer")
+        }
+        for row in 0..3 {
+            v.row_ix(row, ui.Box { gap: 4.0 }) { mut v =>
+                for i in row * 4..row * 4 + 4 { desk_weight_button(mut v, s, i, (width - 12.0) * 0.25) }
+            }
+        }
+        desk_weight_button(mut v, s, 12, width)
+    }
+    desk_path_input(mut v, "path", "Transformer file or folder", "Use the shared folder's transformer/", .Checkpoint, f.transformer, .Checkpoint)
+    desk_rule(mut v, "rule")
+    v.col("adapters", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("heading", ui.Box { align: .Center, h: desk_fixed(32.0) }) { mut v =>
+            desk_title(mut v, "LoRA")
+            v.space()
+            desk_button(mut v, "add", "Add", .Hug, 32.0, .Soft, .Pick(.Adapter), .Plus)
+        }
+        for i in 0..f.adapters.len() {
+            let item: view DeskAdapter = f.adapters[i]
+            let value = (std.num.parse_f64(item.scale) ?? 1.0).to_f32()
+            v.row_ix(i, ui.Box { h: desk_fixed(36.0), gap: 10.0, align: .Center }) { mut v =>
+                let clip = v.style(ui.Style { clip_children: true })
+                v.row("name", ui.Box { style: clip }) { mut v => desk_label(mut v, desk_ellipsis(std.path.file_name(item.path) ?? item.path.clone(), 22), 13.5, DESK_MEDIUM, DESK_TEXT) }
+                desk_slider(mut v, "strength", "LoRA strength", value, ui.kit.SliderSpec { max: 2.0, step: 0.05, width: 110.0 }) { x => desk_level(.Strength(i), x) }
+                v.col("number", ui.Box { w: desk_fixed(58.0) }) { mut v => desk_field(mut v, "scale", "1", item.scale, .Strength(i)) }
+                desk_icon_button(mut v, "remove", "Remove", .Close, .Quiet, .RemoveAdapter(i), .Above, 32.0)
+            }
+        }
+        if f.adapters.is_empty() { desk_copy(mut v, "help", "Layer local adapters over the model without changing its files.", DESK_SOFT) }
+    }
+    desk_rule(mut v, "rule2")
+    desk_path_input(mut v, "shared", "Shared folder with the text encoder and VAE", "weights/…", .Model, f.model, .Model)
+}
+
+priv fn desk_tuning_panel(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
+    let f: view DeskForm = s.form
+    desk_head(mut v, "Tuning", "")
+    v.row("first", ui.Box { gap: 12.0, align: .End }) { mut v =>
+        v.col("seed", ui.Box { gap: 7.0 }) { mut v =>
+            desk_sub(mut v, "Seed")
+            v.row("entry", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                desk_field(mut v, "value", "Number", f.seed, .Seed)
+                desk_icon_button(mut v, "random", "Another seed", .Dice, .Soft, .Random, .Above, 36.0)
+            }
+        }
+        v.col("images", ui.Box { w: desk_fixed(132.0), gap: 7.0 }) { mut v =>
+            desk_sub(mut v, "Images")
+            v.row("entry", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                desk_icon_button(mut v, "fewer", "Fewer", .Minus, .Soft, .Count(false), .Above, 36.0)
+                desk_field(mut v, "value", "1", f.count, .Count)
+                desk_icon_button(mut v, "more", "More", .Plus, .Soft, .Count(true), .Above, 36.0)
+            }
+        }
+    }
+    desk_toggle(mut v, "reseed", "New seed for every run", s.reseed, .Reseed)
+    desk_rule(mut v, "rule")
+    let custom = !f.sigmas.trim().is_empty()
+    if f.turbo || custom {
+        v.row("steps", ui.Box { h: desk_fixed(26.0), align: .Center }) { mut v =>
+            desk_label(mut v, "Steps", 13.5, DESK_MEDIUM, DESK_TEXT)
+            v.space()
+            desk_sub(mut v, if custom { "Set by the custom schedule" } else { "Turbo always takes 8" })
+        }
+    } else {
+        desk_dial(mut v, "steps", "Steps", f.steps, 40.0, ui.kit.SliderSpec { min: 2.0, max: 80.0, step: 1.0, width: width - 150.0 }, .Steps)
+    }
+    desk_dial(mut v, "cfg", "Guidance", f.cfg, 1.0, ui.kit.SliderSpec { min: 1.0, max: 10.0, step: 0.5, width: width - 150.0 }, .Guidance)
+    let guided = (std.num.parse_f64(f.cfg) ?? 1.0) > 1.0
+    desk_labeled(mut v, "negative", "Keep out of the picture", "Blur, extra fingers, watermark…", .Negative, f.negative)
+    if guided && f.negative.is_empty() && f.negative_embeddings.is_empty() {
+        desk_copy(mut v, "guided", "Guidance needs something to steer away from. Fill in the field above.", DESK_APRICOT)
+    } else if !guided && !f.negative.is_empty() {
+        desk_copy(mut v, "unguided", "Ignored at guidance 1. Raise it to use this field.", DESK_APRICOT)
+    }
+    desk_toggle(mut v, "split", "Several prompts at once", f.prompt_batch, .PromptBatch)
+    if f.prompt_batch { desk_copy(mut v, "split-help", "Put --- on its own line between prompts. Each one makes the number of images above.", DESK_SOFT) }
+    desk_rule(mut v, "rule2")
+    v.row("advanced", ui.Box { h: desk_fixed(28.0), align: .Center }) { mut v =>
+        v.on_click(.Flip(.Advanced))
+        v.describe_label("Advanced")
+        v.describe(if s.advanced { ui.EXPANDED } else { 0 }, "")
+        desk_label(mut v, "Advanced", 13.5, DESK_MEDIUM, DESK_TEXT)
+        v.space()
+        desk_icon(mut v, if s.advanced { .Down } else { .Right }, DESK_SOFT)
+    }
+    if s.advanced {
+        desk_labeled(mut v, "sigmas", "Custom schedule, decreasing from 1", "1, 0.8, 0.45, 0.1", .Sigmas, f.sigmas)
+        desk_toggle(mut v, "cache", "Reuse the prompt between steps", f.cache, .Cache)
+        desk_path_input(mut v, "positive", "Prompt embeddings", "Computed from the prompt", .Embeddings, f.embeddings, .Embeddings)
+        desk_path_input(mut v, "unwanted", "Negative embeddings", "Computed from the field above", .NegativeEmbeddings, f.negative_embeddings, .NegativeEmbeddings)
+        desk_path_input(mut v, "latents", "Initial latents", "Noise from the seed", .Latents, f.latents, .Latents)
+    }
+}
+
+priv fn desk_dial(mut v: ui.View<DeskMsg>, key: str, title: str, text: str, fallback: f64, spec: ui.kit.SliderSpec, field: DeskField) {
+    v.row(key, ui.Box { h: desk_fixed(36.0), align: .Center, gap: 12.0 }) { mut v =>
+        v.row("title", ui.Box { w: desk_fixed(68.0) }) { mut v => desk_label(mut v, title, 13.5, DESK_MEDIUM, DESK_TEXT) }
+        desk_slider(mut v, "slider", title, (std.num.parse_f64(text) ?? fallback).to_f32(), spec) { x => desk_level(field, x) }
+        desk_field(mut v, "value", title, text, field)
+    }
+}
+
+priv fn desk_output_panel(mut v: ui.View<DeskMsg>, s: DeskState) {
+    let f: view DeskForm = s.form
+    desk_head(mut v, "Saving", "")
+    desk_path_input(mut v, "file", "PNG file", "A new file in outputs/", .Output, f.output, .Folder)
+    desk_toggle(mut v, "latents", "Keep latents beside the image", f.save_latents, .SaveLatents)
+    desk_toggle(mut v, "embeddings", "Keep prompt embeddings", f.save_embeddings, .SaveEmbeddings)
+}
+
+priv fn desk_helper(mut v: ui.View<DeskMsg>, key: str, title: str, detail: str, icon: DeskIcon, aid: DeskAid) {
+    let style = v.style(ui.Style { hover_bg: .Some(desk_veil(0.09)), radius: 12.0 })
+    v.row(key, ui.Box { h: desk_fixed(50.0), align: .Center, gap: 13.0, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
+        desk_icon(mut v, icon, DESK_SOFT)
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            desk_label(mut v, title, 13.5, DESK_MEDIUM, DESK_TEXT)
+            desk_label(mut v, detail, 12.5, DESK_BODY, DESK_SOFT)
+        }
+    }
+    v.on_click(.Insert(aid))
+    v.describe_label("$title. $detail")
+}
+
+priv fn desk_helpers_panel(mut v: ui.View<DeskMsg>, s: DeskState) {
+    v.row("head", ui.Box { h: desk_fixed(28.0), align: .Center }) { mut v =>
+        desk_title(mut v, "Add to the prompt")
+        v.space()
+        if s.prompt.doc.len() != 0 { desk_button(mut v, "clear", "Clear prompt", .Hug, 28.0, .Quiet, .ClearPrompt) }
+    }
+    for i in 0..2 {
+        let (key, hint, value, field, aid): (str, str, str, DeskField, DeskAid) = if i == 0 {
+            ("lettering", "Words to draw exactly", s.form.lettering.clone(), .Lettering, .Type)
+        } else { ("style", "A style, such as risograph print", s.form.style.clone(), .Style, .Style) }
+        v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            desk_field(mut v, "text", hint, value, field)
+            desk_button(mut v, "add", if i == 0 { "Add lettering" } else { "Add style" }, desk_fixed(118.0), 36.0, .Soft, .Insert(aid))
+        }
+    }
+    desk_rule(mut v, "rule")
+    if s.refs.is_empty() {
+        v.row("none", ui.Box { h: desk_fixed(40.0), align: .Center, gap: 12.0 }) { mut v =>
+            desk_copy(mut v, "why", "Cutouts, edits and combinations start from a reference image.", DESK_SOFT)
+            desk_button(mut v, "image", "Add image", .Hug, 34.0, .Soft, .Pick(.Reference), .AddImage)
+        }
+        return
+    }
+    v.col("edits", ui.Box { gap: 0.0 }) { mut v =>
+        desk_helper(mut v, "identity", "Keep the person", "Same face, hair and proportions as image 1", .Person, .Identity)
+        desk_helper(mut v, "product", "Keep the product", "Shape, materials and lettering stay exact", .Package, .Product)
+        desk_helper(mut v, "compose", "Combine images", "One scene with matching light and scale", .Combine, .Compose)
+        desk_helper(mut v, "extract", "Cut out the subject", "Isolated, on a transparent background", .Cut, .Extract)
+        desk_helper(mut v, "remove", "Remove the background", "Everything in front stays where it is", .Backdrop, .Remove)
+        desk_helper(mut v, "layer", "Edit a cutout", "Keeps its transparency and soft edges", .Cutout, .Layer)
+    }
+}
+
+// Opens above its control. The surface behind it stops at the dock, so the prompt, the
+// other controls and Generate stay live while a panel is open.
+priv fn desk_panels(mut v: ui.View<DeskMsg>, s: DeskState, f: DeskFrame) {
+    let top = f.h - f.dock_h - DESK_EDGE
+    let wide: f32 = match s.panel { .Model => 456.0, .Helpers => 440.0, _ => 412.0 }
+    let width = std.num.min(wide, f.w - 2.0 * DESK_EDGE)
+    let dock = f.side + (f.w - f.side - f.dock_w) * 0.5
+    let want = if s.panel == .Helpers { dock + f.dock_w - width } else { dock + desk_chip_left(f.dock_w, s.panel) }
+    let left = std.num.clamp(want, DESK_EDGE, f.w - width - DESK_EDGE)
+    let inner = width - 36.0
+    let cover = v.style(ui.Style { overlay: true })
+    v.stack("panels", ui.Box { h: desk_fixed(top), style: cover }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()) })
+        v.button_box("away", "", .Fill, .Fill, clear, .Panel(.None))
+        v.describe_label("Close panel")
+        v.col("place", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left, bottom: 10.0 } }) { mut v =>
+            let sheet = v.style(ui.Style {
+                bg: .Some(desk_c(DESK_SHEET)), border_w: 1.0, border: .Some(desk_veil(0.13)), radius: 22.0
+                shadow_blur: 44.0, shadow_dy: 14.0, shadow_alpha: 0.6, fade_enter: true, enter_dy: 10.0, clip_children: true
+            })
+            let key = match s.panel { .Canvas => "canvas", .Model => "model", .Tuning => "tuning", .Output => "output", _ => "helpers" }
+            v.col(key, ui.Box { w: desk_fixed(width), style: sheet }) { mut v =>
+                v.scroll("body", ui.Box { h: .Hug, max_h: std.num.max(120.0, top - 20.0), gap: 14.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 16.0, bottom: 18.0 } }) { mut v =>
+                    match s.panel {
+                        .Canvas => desk_canvas_panel(mut v, s, inner)
+                        .Model => desk_model_panel(mut v, s, inner)
+                        .Tuning => desk_tuning_panel(mut v, s, inner)
+                        .Output => desk_output_panel(mut v, s)
+                        _ => desk_helpers_panel(mut v, s)
+                    }
+                }
+            }
+        }
+    }
+}

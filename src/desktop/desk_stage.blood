@@ -39,14 +39,16 @@ priv fn desk_overlay(mut v: ui.View<DeskMsg>, ref: DeskRef, size: ui.Size) {
 priv fn desk_media(mut v: ui.View<DeskMsg>, s: DeskState, photo: DeskPhoto, w: f32, h: f32) {
     let size = desk_fit(photo.width.to_f32(), photo.height.to_f32(), w, h)
     let style = v.style(ui.Style {
-        bg: .Some(desk_c(DESK_INSET)), clip_children: true, radius: if s.screen == .Welcome { 16.0 } else { 2.0 }
+        bg: .Some(desk_c(0x131314)), clip_children: true, radius: 3.0
+        shadow_blur: 46.0, shadow_dy: 16.0, shadow_alpha: 0.6
         scale: s.lens.zoom, anchor_x: s.lens.x, anchor_y: s.lens.y
     })
     v.stack("paper", ui.Box { w: desk_fixed(size.w), h: desk_fixed(size.h), style }) { mut v =>
-        if s.screen != .Welcome && s.checker && !s.grid.is_none() { v.image("checker", size, s.grid) }
+        if s.checker && !s.grid.is_none() { v.image("checker", size, s.grid) }
         if !photo.texture.is_none() {
-            v.image("image", size, photo.texture)
-            v.describe_image(if s.screen == .Welcome { "Afterglow, an illustration of mountains at sunset" } else { photo.path })
+            let arrive = v.style(ui.Style { fade_enter: true })
+            v.image_styled("image-${photo.texture.raw}", size, photo.texture, arrive)
+            v.describe_image(photo.path)
         }
         if s.screen == .Reference { desk_overlay(mut v, s.refs[s.selected], size) }
     }
@@ -59,140 +61,269 @@ priv fn desk_media(mut v: ui.View<DeskMsg>, s: DeskState, photo: DeskPhoto, w: f
     }
 }
 
-priv fn desk_tools(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
-    let ref: view DeskRef = s.refs[s.selected]
-    let show_mask = !ref.mask.path.is_empty()
-    let width = std.num.min(590.0, room)
-    v.col("tools", ui.Box { w: desk_fixed(width), gap: 7.0 }) { mut v =>
-        v.row("tools", ui.Box { gap: 5.0, align: .Center }) { mut v =>
-            desk_pill(mut v, "circle", "Circle", s.tool == .Circle, .Tool(.Circle))
-            desk_pill(mut v, "paint", "Paint", s.tool == .Paint, .Tool(.Paint))
-            desk_pill(mut v, "mask", "Mask", s.tool == .Mask, .Tool(.Mask))
-            desk_pill(mut v, "undo", "Undo", false, .Undo(false))
-            desk_pill(mut v, "redo", "Redo", false, .Undo(true))
-            desk_pill(mut v, "clear", "Clear", false, .ClearMarks)
-        }
-        v.row("options", ui.Box { gap: 5.0, align: .Center }) { mut v =>
-            if s.tool == .Mask {
-                desk_action(mut v, "pick", if show_mask { "Replace mask" } else { "Import mask" }, 102.0, .Pick(.Mask))
-                if show_mask { desk_action(mut v, "delete", "Unlink", 54.0, .DetachMask) }
-            } else {
-                let colors: [DeskInk; 4] = [.Red, .Blue, .Gold, .Green]
-                for color in colors {
-                    let style = v.style(ui.Style {
-                        bg: .Some(desk_c(desk_rgb(color))), radius: 14.0, border_w: if color == s.ink { 3.0 } else { 1.0 }
-                        border: .Some(desk_c(if color == s.ink { DESK_TEXT } else { DESK_BORDER })), hover_border: .Some(desk_c(DESK_TEXT))
-                    })
-                    let name = desk_color_name(color)
-                    v.rect(name, ui.Box { w: desk_fixed(25.0), h: desk_fixed(25.0), style })
-                    v.on_click(.Ink(color))
-                    v.describe_label(name)
-                    v.describe_radio(color == s.ink)
+// --- Prints on the table --------------------------------------------------------------
+
+priv fn desk_fan_id(i: u64) -> ui.Id {
+    ui.key("studio").child("main").child("body").child("desk").child("stage").child("welcome").child("fan").index(i).child("print")
+}
+
+priv fn desk_fan_hover(mut v: ui.View<DeskMsg>) -> Option<u64> {
+    for i in 0..4 { if v.is_hovered(desk_fan_id(i)) { return .Some(i) } }
+    .None
+}
+
+priv fn desk_welcome(mut v: ui.View<DeskMsg>, s: DeskState, w: f32, h: f32) {
+    let pt = std.num.clamp(std.num.min(w * 0.062, h * 0.115), 30.0, 62.0)
+    let hover = desk_fan_hover(mut v)
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        desk_label(mut v, "Start with a sentence", pt, DESK_SERIF, DESK_TEXT)
+        v.describe_heading()
+        desk_label(mut v, if w > 520.0 { "Describe a picture below, or borrow the prompt behind one of these." } else { "Describe it below, or borrow one of these." }, 15.0, DESK_BODY, DESK_SOFT)
+        // Each texture is 760 × 640 with its shadow. Neighbours overlap by a third.
+        let room = h - pt * 1.4 - 96.0
+        let card_h = std.num.clamp(std.num.min(room, w * 0.3), 60.0, 380.0)
+        let size = ui.Size { w: card_h * 1.1875, h: card_h }
+        let step = size.w * 0.62
+        let drops: [f32; 4] = [10.0, 2.0, 16.0, 6.0]
+        v.stack("fan", ui.Box { w: desk_fixed(size.w + 3.0 * step), h: desk_fixed(size.h + 24.0) }) { mut v =>
+            for turn in 0..5 {
+                // The raised print is declared last, above its neighbours.
+                let i = if turn == 4 { hover ?? break } else { turn }
+                if (turn < 4 && hover == .Some(i)) || s.prints[i].is_none() { continue }
+                let raised = hover == .Some(i)
+                let pad = ui.Insets { left: step * i.to_f32(), top: if raised { 0.0 } else { drops[i] } }
+                v.col_ix(i, ui.Box { w: desk_fixed(pad.left + size.w), pad }) { mut v =>
+                    let style = v.style(ui.Style { animate: true, fade_enter: true, enter_dy: 36.0, scale: if raised { 1.04 } else { 1.0 } })
+                    v.image_styled("print", size, s.prints[i], style)
+                    v.on_click(.Insert(.Example(i)))
+                    v.describe_label("Use the prompt of ${desk_example(i).0}")
                 }
             }
-            v.space()
-            if width > 440.0 { desk_sub(mut v, "Brush") }
-            let sizes: [f32; 4] = [5.0, 12.0, 36.0, 84.0]
-            let labels: [str; 4] = ["S", "M", "L", "XL"]
-            for k in 0..4 {
-                desk_button(mut v, labels[k], labels[k], desk_fixed(32.0), 28.0, desk_on(s.thickness == sizes[k]), .StrokeSize(sizes[k]))
+        }
+        v.row("legend", ui.Box { w: .Hug, h: desk_fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
+            if hover is .Some(i) {
+                let (title, medium) = desk_example(i)
+                desk_label(mut v, title, 14.0, DESK_MEDIUM, DESK_TEXT)
+                desk_sub(mut v, "$medium  ·  Click to use this prompt")
             }
-        }
-        let hint = match s.tool {
-            .Circle => "Drag from the center to the edge of the region."
-            .Paint => "Paint an edit guide. The original stays untouched."
-            .Mask => "Cyan becomes white in a separate mask image."
-        }
-        desk_sub(mut v, hint)
-    }
-}
-
-priv fn desk_stage_top(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
-    v.row("toolbar", ui.Box { h: desk_fixed(36.0), align: .Center, gap: 7.0 }) { mut v =>
-        if s.screen == .Welcome {
-            desk_title(mut v, "Preview")
-        } else {
-            if !s.refs.is_empty() {
-                desk_button(mut v, "ref", "Image ${s.selected + 1}", desk_fixed(75.0), 30.0, desk_on(s.screen == .Reference), .View(.Reference))
-            }
-            if !s.output.path.is_empty() {
-                desk_button(mut v, "result", "Output", desk_fixed(70.0), 30.0, desk_on(s.screen == .Output), .View(.Output))
-            }
-        }
-        v.space()
-        if s.screen == .Reference {
-            desk_button(mut v, "markup", if s.markup { "Done" } else { "Mark up" }, desk_fixed(80.0), 30.0, desk_on(s.markup), .Flip(.Markup))
-        }
-        if s.screen != .Welcome {
-            desk_button(mut v, "checker", "Grid", desk_fixed(48.0), 30.0, desk_on(s.checker), .Flip(.Checker))
-            let zoom = if s.lens.zoom == 1.0 { "Fit +" } else { "${s.lens.zoom.to_u64()}×" }
-            desk_button(mut v, "zoom", zoom, desk_fixed(48.0), 30.0, desk_on(s.lens.zoom > 1.0), .Zoom)
-            v.describe_label("Zoom image, up to 8×, then fit")
-        }
-        if s.screen == .Welcome || room >= 500.0 {
-            desk_action(mut v, "full", "Full screen", 89.0, .Fullscreen)
         }
     }
 }
 
-priv fn desk_stage_bottom(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
-    if s.screen == .Welcome {
-        v.row("example", ui.Box { h: desk_fixed(56.0), align: .Center, gap: 10.0 }) { mut v =>
-            v.col("caption", ui.Box { gap: 4.0 }) { mut v =>
-                desk_title(mut v, "Afterglow")
-                desk_sub(mut v, "Original Vellum illustration")
-            }
-            desk_button(mut v, "try", "Use scene prompt", desk_fixed(146.0), 34.0, .Selected, .Insert(.Welcome))
+// --- A render in progress -------------------------------------------------------------
+
+priv fn desk_tint_at(t: f32) -> ui.Color {
+    if t < 0.5 { desk_c(DESK_APRICOT).mix_srgb(desk_c(DESK_ROSE), t * 2.0) } else { desk_c(DESK_ROSE).mix_srgb(desk_c(DESK_IRIS), t * 2.0 - 1.0) }
+}
+
+// The sheet that will hold the picture, folding itself: creases while the prompt is read,
+// then one facet at a time as layers finish. It moves only with real progress, so the GPU
+// stays with the render instead of an animation.
+priv fn desk_folds(mut c: ui.canvas.Ctx, size: ui.Size, creased: f32, fraction: f32) {
+    let cols = std.num.clamp(std.f32.round(std.f32.sqrt(54.0 * size.w / size.h)), 3.0, 18.0).to_u64()
+    let rows = std.num.max(3, 54 / cols)
+    let points: Vec<ui.canvas.Pt> = []
+    let seed: u32 = 91
+    for j in 0..rows + 1 {
+        for i in 0..cols + 1 {
+            let dx = (desk_noise(mut seed) - 0.5) * 0.62
+            let dy = (desk_noise(mut seed) - 0.5) * 0.62
+            let x = if i == 0 || i == cols { i.to_f32() } else { i.to_f32() + dx }
+            let y = if j == 0 || j == rows { j.to_f32() } else { j.to_f32() + dy }
+            points.push(ui.canvas.Pt.new(x / cols.to_f32(), y / rows.to_f32()))
         }
-    } else if s.screen == .Reference {
-        let ref: view DeskRef = s.refs[s.selected]
-        v.row("source", ui.Box { h: desk_fixed(54.0), align: .Center, gap: 6.0 }) { mut v =>
-            v.col("caption", ui.Box { gap: 4.0 }) { mut v =>
-                let name = std.path.file_name(ref.image.path) ?? ref.image.path.clone()
-                desk_title(mut v, desk_tail(name, if room < 490.0 { 20 } else { 36 }))
-                let marks = ref.sketch.depth
-                if s.lens.zoom > 1.0 && !s.markup { desk_sub(mut v, "Drag to pan · Ctrl + 0 to fit") }
-                else { desk_sub(mut v, "${ref.image.width} × ${ref.image.height}  ·  $marks marks") }
+    }
+    let zero = ui.canvas.Pt.new(0.0, 0.0)
+    let crease = ui.canvas.StrokeStyle { width: 1.0, ink: desk_veil(0.13) }
+    for j in 0..rows {
+        for i in 0..cols {
+            let k = j * (cols + 1) + i
+            let a = points[k]
+            let b = points[k + 1]
+            let d = points[k + cols + 1]
+            let e = points[k + cols + 2]
+            let falling = desk_noise(mut seed) > 0.5
+            let folds: [[ui.canvas.Pt; 3]; 2] = if falling { [[a, b, e], [a, e, d]] } else { [[a, b, d], [b, e, d]] }
+            for fold in folds {
+                let shade = desk_noise(mut seed)
+                let order = (fold[0].x + fold[1].x + fold[2].x + 3.0 - fold[0].y - fold[1].y - fold[2].y) / 6.0
+                let lit = std.num.clamp((fraction * 1.16 - order * 0.9 - shade * 0.1) * 16.0, 0.0, 1.0)
+                let blank = desk_veil(0.02 + 0.035 * shade)
+                let inks: [ui.Color; 3] = [blank; 3]
+                if lit > 0.0 {
+                    for n in 0..3 {
+                        let tint = desk_tint_at((fold[n].x + 1.0 - fold[n].y) * 0.5)
+                        inks[n] = tint.mix_srgb(desk_c(if shade > 0.5 { 0xfff4ea } else { 0x5d2f74 }), 0.34 * (shade - 0.5).abs() * 2.0).with_alpha(std.num.max(blank.a, lit))
+                    }
+                }
+                c.tri(fold[0].scale(zero, size.w, size.h), fold[1].scale(zero, size.w, size.h), fold[2].scale(zero, size.w, size.h), inks[0], inks[1], inks[2], 0)
             }
-            if s.selected > 0 { desk_action(mut v, "prev", "Prev", 48.0, .Reference(s.selected - 1)) }
-            if s.selected + 1 < s.refs.len() { desk_action(mut v, "next", "Next", 48.0, .Reference(s.selected + 1)) }
-            if room > 420.0 { desk_action(mut v, "copy", "Copy path", 79.0, .CopyPath) }
+            if (a.x + 1.0 - a.y) * 0.5 <= creased {
+                if falling { c.line(a.scale(zero, size.w, size.h), e.scale(zero, size.w, size.h), crease) } else { c.line(b.scale(zero, size.w, size.h), d.scale(zero, size.w, size.h), crease) }
+                if i + 1 < cols { c.line(b.scale(zero, size.w, size.h), e.scale(zero, size.w, size.h), crease) }
+                if j + 1 < rows { c.line(d.scale(zero, size.w, size.h), e.scale(zero, size.w, size.h), crease) }
+            }
         }
+    }
+}
+
+priv fn desk_pending_size(s: DeskState) -> (u64, u64) {
+    let job: view Job = s.pending.job
+    if job.width != 0 { return (job.width, job.height) }
+    if s.refs.is_empty() { (1, 1) } else { (s.refs[s.refs.len() - 1].image.width, s.refs[s.refs.len() - 1].image.height) }
+}
+
+priv fn desk_pending(mut v: ui.View<DeskMsg>, s: DeskState, w: f32, h: f32) {
+    let (pw, ph) = desk_pending_size(s)
+    let size = desk_fit(pw.to_f32(), ph.to_f32(), w, h)
+    let style = v.style(ui.Style {
+        bg: .Some(desk_c(0x171718)), radius: 3.0, clip_children: true, fade_enter: true, shadow_blur: 46.0, shadow_dy: 16.0, shadow_alpha: 0.5
+    })
+    let creased = desk_warmth(s.progress)
+    v.stack("sheet", ui.Box { w: desk_fixed(size.w), h: desk_fixed(size.h), style }) { mut v =>
+        v.canvas_static("folds", size) { mut c =>
+            desk_folds(mut c, size, creased, s.fraction)
+        }
+    }
+    v.describe_label("Rendering")
+    v.describe_range(s.fraction, 0.0, 1.0)
+}
+
+// --- Under the picture ----------------------------------------------------------------
+
+priv fn desk_legend(mut v: ui.View<DeskMsg>, title: str, detail: str) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.col("caption", ui.Box { h: .Fill, gap: 4.0, justify: .Center, style: clip }) { mut v =>
+        desk_label(mut v, title, 14.0, DESK_MEDIUM, DESK_TEXT)
+        desk_sub(mut v, detail)
+    }
+}
+
+priv fn desk_result_bar(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
+    let entry: view DeskRecord = s.history[s.record]
+    let n = output_count(entry.job)
+    let text = entry.prompt.replace("\n", " ")
+    if room >= 700.0 {
+        let title = if text.is_empty() { "From prompt embeddings" } else { desk_ellipsis(text, ((room - 440.0) / 7.4).to_u64()) }
+        desk_legend(mut v, title, "${s.output.width} × ${s.output.height}  ·  ${if entry.job.turbo { "Turbo" } else { "Standard" }}  ·  seed ${entry.job.seed}")
+    } else { v.space() }
+    if n > 1 {
+        if s.index > 0 { desk_icon_button(mut v, "prev", "Previous image", .Left, .Soft, .Image(s.index - 1), .Above) }
+        desk_sub(mut v, "${s.index + 1} of $n")
+        if s.index + 1 < n { desk_icon_button(mut v, "next", "Next image", .Right, .Soft, .Image(s.index + 1), .Above) }
+    }
+    desk_icon_button(mut v, "path", "Copy file path", .Copy, .Soft, .CopyPath, .Above)
+    desk_button(mut v, "restore", "Reuse settings", .Hug, 34.0, .Soft, .Restore, .Reuse)
+    desk_button(mut v, "use", "Edit this image", .Hug, 34.0, .Soft, .Reuse, .Pen)
+}
+
+priv fn desk_reference_bar(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
+    let ref: view DeskRef = s.refs[s.selected]
+    if room >= 560.0 {
+        let name = std.path.file_name(ref.image.path) ?? ref.image.path.clone()
+        let marks = match ref.sketch.depth { 0 => "", 1 => "  ·  1 mark", _ => "  ·  ${ref.sketch.depth} marks" }
+        desk_legend(mut v, "Image ${s.selected + 1}  ·  ${desk_tail(name, 30)}", "${ref.image.width} × ${ref.image.height}$marks")
+    } else { v.space() }
+    if s.refs.len() > 1 {
+        if s.selected > 0 { desk_icon_button(mut v, "earlier", "Move earlier", .Left, .Soft, .Shift(false), .Above) }
+        if s.selected + 1 < s.refs.len() { desk_icon_button(mut v, "later", "Move later", .Right, .Soft, .Shift(true), .Above) }
+    }
+    desk_icon_button(mut v, "remove", "Remove image", .Trash, .Soft, .Remove(s.selected), .Above)
+    desk_button(mut v, "markup", "Mark up", .Hug, 34.0, .Soft, .Flip(.Markup), .Brush)
+}
+
+priv fn desk_tool_choice(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
+    let tools: [DeskTool; 3] = [.Circle, .Paint, .Mask]
+    let choice: u64 = match s.tool { .Circle => 0, .Paint => 1, .Mask => 2 }
+    desk_segments(mut v, "tool", ["Circle", "Brush", "Mask"], .Some(choice), width) { i => .Tool(tools[i]) }
+}
+
+priv fn desk_tool_ink(mut v: ui.View<DeskMsg>, s: DeskState) {
+    if s.tool == .Mask {
+        desk_icon_button(mut v, "pick", "Import a mask file", .Folder, .Soft, .Pick(.Mask), .Above)
+        if !s.refs[s.selected].mask.path.is_empty() { desk_icon_button(mut v, "detach", "Remove imported mask", .Trash, .Soft, .DetachMask, .Above) }
     } else {
-        let n = output_count(s.history[s.record].job)
-        v.col("result", ui.Box { gap: 6.0 }) { mut v =>
-            v.row("meta", ui.Box { h: desk_fixed(30.0), gap: 5.0, align: .Center }) { mut v =>
-                desk_sub(mut v, "${s.output.width} × ${s.output.height}   ·   ${s.index + 1} of $n")
-                v.space()
-                if s.index > 0 { desk_action(mut v, "prev", "Prev", 50.0, .Image(s.index - 1)) }
-                if s.index + 1 < n { desk_action(mut v, "next", "Next", 50.0, .Image(s.index + 1)) }
+        let colors: [DeskInk; 4] = [.Red, .Blue, .Gold, .Green]
+        for color in colors {
+            let on = color == s.ink
+            let name = desk_color_name(color)
+            let ring = v.style(ui.Style { corners: .Circle, border_w: 2.0, border: .Some(if on { desk_c(DESK_TEXT) } else { ui.Color.clear() }), hover_border: .Some(desk_veil(0.5)) })
+            v.row(name, ui.Box { w: desk_fixed(28.0), h: desk_fixed(28.0), align: .Center, justify: .Center, style: ring }) { mut v =>
+                let dot = v.style(ui.Style { bg: .Some(desk_c(desk_rgb(color))), corners: .Circle })
+                v.rect("dot", ui.Box { w: desk_fixed(18.0), h: desk_fixed(18.0), style: dot })
             }
-            v.row("actions", ui.Box { gap: 6.0 }) { mut v =>
-                desk_pill(mut v, "path", "Copy path", false, .CopyPath)
-                desk_pill(mut v, "restore", "Restore run", false, .Restore)
-                desk_pill(mut v, "use", "Use as input", true, .Reuse)
-            }
+            v.on_click(.Ink(color))
+            v.describe_label(name)
+            v.describe_radio(on)
         }
     }
+    v.spacer("gap", desk_fixed(4.0), desk_fixed(1.0))
+    desk_sub(mut v, "Size")
+    desk_slider(mut v, "size", "Brush size", s.thickness, ui.kit.SliderSpec { min: 4.0, max: 120.0, step: 4.0, width: 120.0 }) { x => .StrokeSize(x) }
 }
+
+priv fn desk_tool_end(mut v: ui.View<DeskMsg>) {
+    v.space()
+    desk_icon_button(mut v, "undo", "Undo mark · Ctrl Z", .Undo, .Quiet, .Undo(false), .Above)
+    desk_icon_button(mut v, "redo", "Redo mark · Ctrl Shift Z", .Redo, .Quiet, .Undo(true), .Above)
+    desk_icon_button(mut v, "clear", "Clear all marks", .Trash, .Quiet, .ClearMarks, .Above)
+    desk_button(mut v, "done", "Done", desk_fixed(64.0), 34.0, .Paper, .Flip(.Markup))
+}
+
+priv fn desk_tools(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
+    if room >= DESK_TOOLS_WIDE {
+        desk_tool_choice(mut v, s, 216.0)
+        desk_tool_ink(mut v, s)
+        desk_tool_end(mut v)
+        return
+    }
+    v.col("rows", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("first", ui.Box { h: desk_fixed(38.0), align: .Center, gap: 4.0 }) { mut v =>
+            desk_tool_choice(mut v, s, std.num.min(216.0, room - 186.0))
+            desk_tool_end(mut v)
+        }
+        v.row("second", ui.Box { h: desk_fixed(38.0), align: .Center, gap: 8.0 }) { mut v => desk_tool_ink(mut v, s) }
+    }
+}
+
+priv fn desk_pending_bar(mut v: ui.View<DeskMsg>, s: DeskState, room: f32) {
+    desk_label(mut v, "${(s.fraction * 100.0).to_u64()}%", 36.0, DESK_SERIF, DESK_TEXT)
+    v.spacer("gap", desk_fixed(4.0), desk_fixed(1.0))
+    let left = if s.stopping { "Stopping after the current operation" } else if s.remaining != 0 { "About ${desk_elapsed(s.remaining)} left" } else { "${desk_elapsed(s.elapsed)} so far" }
+    desk_legend(mut v, desk_phase(s.progress), left)
+    if room >= 480.0 { desk_button(mut v, "detail", "Details", .Hug, 34.0, .Quiet, .Detail) }
+}
+
+priv const DESK_BAR: f32 = 44.0
+// Below this width the markup tools take two rows.
+priv const DESK_TOOLS_WIDE: f32 = 790.0
 
 priv fn desk_stage(mut v: ui.View<DeskMsg>, s: DeskState, width: f32, height: f32) {
-    let pad: f32 = if width >= 600.0 { 30.0 } else { 16.0 }
-    let room = std.num.max(100.0, width - 2.0 * pad)
-    let editing = s.screen == .Reference && s.markup
-    let bottom: f32 = if s.screen == .Output { 66.0 } else { 56.0 }
-    let available = std.num.max(60.0, height - 36.0 - 36.0 - 28.0 - bottom - (if editing { 106.0 } else { 0.0 }))
-    v.col("stage", ui.Box { h: .Fill, gap: 14.0, align: .Center, pad: ui.Insets.xy(pad, 18.0) }) { mut v =>
-        desk_stage_top(mut v, s, room)
-        if editing { desk_tools(mut v, s, room) }
-        let clip = v.style(ui.Style { clip_children: true })
-        v.col("viewport", ui.Box { h: .Fill, align: .Center, justify: .Center, style: clip }) { mut v =>
-            match s.screen {
-                .Welcome => desk_media(mut v, s, DeskPhoto { width: 1200, height: 900, texture: s.print }, room, available)
-                .Reference => desk_media(mut v, s, s.refs[s.selected].image, room, available)
-                .Output => desk_media(mut v, s, s.output, room, available)
+    let room = std.num.max(100.0, width - 2.0 * DESK_EDGE)
+    let wide = std.num.min(room, DESK_DOCK)
+    let bar = if s.screen == .Reference && s.markup && wide < DESK_TOOLS_WIDE { 2.0 * DESK_BAR } else { DESK_BAR }
+    let available = std.num.max(60.0, height - 20.0 - (if s.screen is .Reference | .Output | .Pending { bar + 16.0 } else { 0.0 }))
+    v.col("stage", ui.Box { h: .Fill, gap: 16.0, align: .Center, pad: ui.Insets { left: DESK_EDGE, right: DESK_EDGE, top: 4.0, bottom: 16.0 } }) { mut v =>
+        match s.screen {
+            .Welcome => desk_welcome(mut v, s, room, available)
+            .Library => desk_library_view(mut v, s, room)
+            _ => {
+                let clip = v.style(ui.Style { clip_children: s.lens.zoom > 1.0 })
+                v.col("viewport", ui.Box { h: .Fill, align: .Center, justify: .Center, style: clip }) { mut v =>
+                    match s.screen {
+                        .Reference => desk_media(mut v, s, s.refs[s.selected].image, room, available)
+                        .Pending => desk_pending(mut v, s, room, available)
+                        _ => desk_media(mut v, s, s.output, room, available)
+                    }
+                }
+                v.row("bar", ui.Box { w: desk_fixed(wide), h: desk_fixed(bar), align: .Center, gap: 8.0 }) { mut v =>
+                    match s.screen {
+                        .Reference => if s.markup { desk_tools(mut v, s, wide) } else { desk_reference_bar(mut v, s, wide) }
+                        .Pending => desk_pending_bar(mut v, s, wide)
+                        _ => desk_result_bar(mut v, s, wide)
+                    }
+                }
             }
         }
-        desk_stage_bottom(mut v, s, room)
     }
 }

@@ -2,12 +2,12 @@ namespace studio
 
 @derive(Copy, Eq)
 priv enum DeskField {
-    Negative, Checkpoint, Model, Source, Output, Steps, Seed, Count, Width, Height, Resolution,
-    Guidance, Sigmas, Embeddings, NegativeEmbeddings, Latents, Folder, Search, Lettering, Style, Strength(u64)
+    Negative, Checkpoint, Model, Output, Steps, Seed, Count, Width, Height, Resolution,
+    Guidance, Sigmas, Embeddings, NegativeEmbeddings, Latents, Folder, Search, Find, Lettering, Style, Strength(u64)
 }
 
 @derive(Copy, Eq)
-priv enum DeskAid { Identity, Product, Extract, Remove, Style, Type, Compose, Layer, Welcome }
+priv enum DeskAid { Identity, Product, Extract, Remove, Style, Type, Compose, Layer, Example(u64) }
 
 priv struct DeskAdapter {
     path: str
@@ -212,6 +212,9 @@ priv fn desk_instruction(f: DeskForm, aid: DeskAid) -> str {
         .Style => if f.style.trim().is_empty() {
             "Apply the visual style of image 2 to image 1, preserving the original composition and subject identity."
         } else { "Render in the style of ${f.style.trim()}, preserving the composition and distinctive subject details." }
-        .Welcome => "A serene alpine lake at dusk, a huge apricot sun setting between layered lilac peaks, luminous peach reflections in deep blue water. A sharp silhouette of tall pines on the shore. A graphic travel print with fine paper grain and no lettering."
+        .Example(0) => "A tiny red sailboat on a still alpine lake at dusk. A huge apricot sun sets between lavender peaks, lighting up coral clouds and the dark silhouettes of pines. Intricate woodblock print, fine paper grain, no lettering."
+        .Example(1) => "A seated origami fox folded from burnt orange and ivory washi paper. A mint green studio backdrop, paper ginkgo leaves and dappled afternoon light. A tactile, meticulously styled product photograph."
+        .Example(2) => "An astronaut in a meadow of wild pink cosmos flowers at blue hour. The gold visor reflects the sunset, a pale moon hangs in the lavender sky. Cinematic 35 mm portrait, shallow depth of field, soft rim light."
+        .Example(_) => "A serene alpine lake at dusk, a huge apricot sun setting between layered lilac peaks, luminous peach reflections in deep blue water. A sharp silhouette of tall pines on the shore. A graphic travel print with fine paper grain and no lettering."
     }
 }

@@ -1,0 +1,159 @@
+namespace studio
+
+// Stroke geometry from Lucide (ISC, see Notice) on its 24-unit grid. Each entry is the
+// icon's SVG path data, with rects and circles spelled as arcs: add one by pasting its `d`.
+@derive(Copy, Eq)
+priv enum DeskIcon {
+    None, AddImage, Picture, Images, Bolt, Layers, Sliders, Output, Wand, Checker, Library, Eye,
+    Full, Plus, Minus, Close, Left, Right, Down, Back, Enter, Swap, Dice, Check, Alert, Copy, Reuse,
+    Undo, Redo, Trash, Pen, Brush, Folder, File, Home, Download, Person, Package, Cut, Combine,
+    Backdrop, Cutout, Model
+}
+
+priv fn desk_icon_path(icon: DeskIcon) -> str {
+    match icon {
+        .None => ""
+        .AddImage => "M16 5h6 M19 2v6 M21 11.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7.5 M21 15l-3.086-3.086a2 2 0 0 0-2.828 0L6 21 M7 9a2 2 0 1 0 4 0a2 2 0 1 0-4 0"
+        .Picture => "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-14a2 2 0 0 1-2-2v-14a2 2 0 0 1 2-2z M7 9a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M21 15l-3.086-3.086a2 2 0 0 0-2.828 0L6 21"
+        .Images => "M22 11l-1.296-1.296a2.4 2.4 0 0 0-3.408 0L11 16 M4 8a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2 M12 7a1 1 0 1 0 2 0a1 1 0 1 0-2 0 M10 2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-10a2 2 0 0 1-2-2v-10a2 2 0 0 1 2-2z"
+        .Bolt => "M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"
+        .Layers => "M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12 M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"
+        .Sliders => "M10 5H3 M12 19H3 M14 3v4 M16 17v4 M21 12h-9 M21 19h-5 M21 5h-7 M8 10v4 M8 12H3"
+        .Output => "M2 7.5V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-1.5 M2 13h10 M5 10l-3 3 3 3"
+        .Wand => "M21.64 3.64l-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72 M14 7l3 3 M5 6v4 M19 14v4 M10 2v2 M7 8H3 M21 16h-4 M11 3H9"
+        .Checker => "M12 3v18 M3 12h18 M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-14a2 2 0 0 1-2-2v-14a2 2 0 0 1 2-2z"
+        .Library => "M4 3h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1z M15 3h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1z M15 14h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1z M4 14h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1z"
+        .Eye => "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0 M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0"
+        .Full => "M8 3H5a2 2 0 0 0-2 2v3 M21 8V5a2 2 0 0 0-2-2h-3 M3 16v3a2 2 0 0 0 2 2h3 M16 21h3a2 2 0 0 0 2-2v-3"
+        .Plus => "M5 12h14 M12 5v14"
+        .Minus => "M5 12h14"
+        .Close => "M18 6 6 18 M6 6l12 12"
+        .Left => "M15 18l-6-6 6-6"
+        .Right => "M9 18l6-6-6-6"
+        .Down => "M6 9l6 6 6-6"
+        .Back => "M12 19l-7-7 7-7 M19 12H5"
+        .Enter => "M20 4v7a4 4 0 0 1-4 4H4 M9 10l-5 5 5 5"
+        .Swap => "M8 3 4 7l4 4 M4 7h16 M16 21l4-4-4-4 M20 17H4"
+        .Dice => "M4 10h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z M17.92 14l3.5-3.5a2.24 2.24 0 0 0 0-3l-5-4.92a2.24 2.24 0 0 0-3 0L10 6 M6 18h.01 M10 14h.01 M15 6h.01 M18 9h.01"
+        .Check => "M20 6 9 17l-5-5"
+        .Alert => "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0 M12 8L12 12 M12 16L12.01 16"
+        .Copy => "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-10a2 2 0 0 1-2-2v-10a2 2 0 0 1 2-2z M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"
+        .Reuse => "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8 M3 3v5h5"
+        .Undo => "M9 14 4 9l5-5 M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"
+        .Redo => "M15 14l5-5-5-5 M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"
+        .Trash => "M10 11v6 M14 11v6 M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6 M3 6h18 M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"
+        .Pen => "M13 21h8 M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"
+        .Brush => "M11 10l3 3 M6.5 21A3.5 3.5 0 1 0 3 17.5a2.62 2.62 0 0 1-.708 1.792A1 1 0 0 0 3 21z M9.969 17.031 21.378 5.624a1 1 0 0 0-3.002-3.002L6.967 14.031"
+        .Folder => "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+        .File => "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z M14 2v4a2 2 0 0 0 2 2h4"
+        .Home => "M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8 M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"
+        .Download => "M12 15V3 M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5"
+        .Person => "M7 8a5 5 0 1 0 10 0a5 5 0 1 0-10 0 M20 21a8 8 0 0 0-16 0"
+        .Package => "M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z M12 22V12 M3.29 7L12 12L20.71 7 M7.5 4.27l9 5.15"
+        .Cut => "M3 6a3 3 0 1 0 6 0a3 3 0 1 0-6 0 M8.12 8.12 12 12 M20 4 8.12 15.88 M3 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0 M14.8 14.8 20 20"
+        .Combine => "M2 9a7 7 0 1 0 14 0a7 7 0 1 0-14 0 M8 15a7 7 0 1 0 14 0a7 7 0 1 0-14 0"
+        .Backdrop => "M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 0l5.999 6a2 2 0 0 1 0 2.828L12.834 21 M5.082 11.09l8.828 8.828"
+        .Cutout => "M4 10c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h4c1.1 0 2 .9 2 2 M10 16c-1.1 0-2-.9-2-2v-4c0-1.1.9-2 2-2h4c1.1 0 2 .9 2 2 M16 14h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2z"
+        .Model => "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z M3.3 7l8.7 5 8.7-5 M12 22V12"
+    }
+}
+
+priv fn desk_scalar(d: str, mut at: u64) -> f32 {
+    while d.byte(at) == ' ' || d.byte(at) == ',' { at += 1 }
+    let negative = d.byte(at) == '-'
+    if negative { at += 1 }
+    let value: f32 = 0.0
+    let unit: f32 = 1.0
+    while at < d.len() {
+        let ch = d.byte(at)
+        if ch == '.' && unit == 1.0 { unit = 0.1 }
+        else if ch >= '0' && ch <= '9' {
+            let digit = (ch - '0').to_f32()
+            if unit == 1.0 { value = value * 10.0 + digit }
+            else {
+                value += digit * unit
+                unit *= 0.1
+            }
+        } else { break }
+        at += 1
+    }
+    if negative { -value } else { value }
+}
+
+// SVG names a circular arc by its ends; the canvas wants its centre and angles.
+priv fn desk_swing(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, r: f32, large: bool, sweep: bool, st: ui.canvas.StrokeStyle) {
+    let dx = (a.x - b.x) * 0.5
+    let dy = (a.y - b.y) * 0.5
+    let half2 = dx * dx + dy * dy
+    if half2 == 0.0 { return }
+    let lift = std.f32.sqrt(std.num.max(0.0, r * r / half2 - 1.0)) * (if large != sweep { 1.0 } else { -1.0 })
+    let center = ui.canvas.Pt.new((a.x + b.x) * 0.5 + lift * dy, (a.y + b.y) * 0.5 - lift * dx)
+    let from = std.f32.atan2(a.y - center.y, a.x - center.x)
+    let to = std.f32.atan2(b.y - center.y, b.x - center.x)
+    if sweep && to < from { to += 6.2831853 }
+    if !sweep && to > from { to -= 6.2831853 }
+    c.arc(center, std.f32.sqrt(std.num.max(r * r, half2)), from, to, st)
+}
+
+priv fn desk_trace(mut c: ui.canvas.Ctx, d: str, k: f32, st: ui.canvas.StrokeStyle) {
+    let at: u64 = 0
+    let cmd: u8 = 0
+    let p = ui.canvas.Pt.new(0.0, 0.0)
+    let first = p
+    while at < d.len() {
+        if d.byte(at) == ' ' {
+            at += 1
+            continue
+        }
+        if d.byte(at) >= 'A' {
+            cmd = d.byte(at)
+            at += 1
+        }
+        let from = p
+        let base = if cmd >= 'a' { p } else { ui.canvas.Pt.new(0.0, 0.0) }
+        match cmd {
+            'm' | 'M' => {
+                p.x = base.x + desk_scalar(d, mut at) * k
+                p.y = base.y + desk_scalar(d, mut at) * k
+                first = p
+                cmd = if cmd == 'm' { 'l' } else { 'L' }
+            }
+            'c' | 'C' => {
+                let xy: [f32; 6] = [0.0; 6]
+                for i in 0..6 { xy[i] = desk_scalar(d, mut at) * k }
+                p = ui.canvas.Pt.new(base.x + xy[4], base.y + xy[5])
+                c.cubic_bezier(from, ui.canvas.Pt.new(base.x + xy[0], base.y + xy[1]), ui.canvas.Pt.new(base.x + xy[2], base.y + xy[3]), p, st)
+            }
+            'a' | 'A' => {
+                let arc: [f32; 7] = [0.0; 7]
+                for i in 0..7 { arc[i] = desk_scalar(d, mut at) }
+                p = ui.canvas.Pt.new(base.x + arc[5] * k, base.y + arc[6] * k)
+                desk_swing(mut c, from, p, arc[0] * k, arc[3] == 1.0, arc[4] == 1.0, st)
+            }
+            _ => {
+                match cmd {
+                    'h' | 'H' => p.x = base.x + desk_scalar(d, mut at) * k
+                    'v' | 'V' => p.y = base.y + desk_scalar(d, mut at) * k
+                    'l' | 'L' => {
+                        p.x = base.x + desk_scalar(d, mut at) * k
+                        p.y = base.y + desk_scalar(d, mut at) * k
+                    }
+                    _ => p = first
+                }
+                // A zero-length dot still needs a direction for its round cap.
+                c.line(from, if p == from { ui.canvas.Pt.new(p.x + 0.01, p.y) } else { p }, st)
+            }
+        }
+    }
+}
+
+priv fn desk_icon_at(mut v: ui.View<DeskMsg>, icon: DeskIcon, size: f32, rgb: u32) {
+    v.canvas_static("icon", ui.Size { w: size, h: size }) { mut c =>
+        desk_trace(mut c, desk_icon_path(icon), size / 24.0, ui.canvas.StrokeStyle { width: 0.7 + size * 0.045, ink: desk_c(rgb), caps: ui.CAP_ROUND })
+    }
+    v.decorative()
+}
+
+priv fn desk_icon(mut v: ui.View<DeskMsg>, icon: DeskIcon, rgb: u32) {
+    desk_icon_at(mut v, icon, 18.0, rgb)
+}

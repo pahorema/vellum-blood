@@ -103,6 +103,7 @@ priv fn desk_collision(job: Job, refs: [DeskRef]) -> bool needs { std.sys.Fs } f
 priv fn desk_generate(mut s: DeskState, replace: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fault } {
     if !s.folder.is_empty() { return }
     s.modal = .None
+    if s.reseed { s.form.seed = "${std.sys.Clock.now() % 4294967296}" }
     let now = std.sys.Clock.wall()
     let job = desk_job(s.form, s.prompt.doc.text(), now.ns)?
     validate(job)?
@@ -124,22 +125,22 @@ priv fn desk_generate(mut s: DeskState, replace: bool) needs { std.sys.Fs, std.s
     s.progress = "Starting renderer"
     s.fraction = 0.0
     s.started = std.sys.Clock.now()
+    s.denoising = 0
     s.elapsed = 0
+    s.remaining = 0
     s.stopping = false
     desk_note(mut s, "", false)
+    desk_look(mut s, .Pending)
 }
 
 priv fn desk_open_result(mut s: DeskState, record: u64, index: u64) needs { std.sys.Fs, ui.WindowHost } fails { Fault } {
     let path = output_path(s.history[record].job, index)
     let photo = desk_photo(s.host, path, false)?
-    desk_release(s.host, s.output)
-    s.output = move photo
-    s.screen = .Output
-    s.lens = DeskLens {}
+    let previous = std.mem.replace(mut s.output, move photo)
+    desk_retire(mut s, move previous)
     s.record = record
     s.index = index
-    s.canvas = true
-    s.markup = false
+    desk_look(mut s, .Output)
 }
 
 priv fn desk_dispose_refs(host: u64, refs: [DeskRef]) needs { ui.WindowHost } {
@@ -159,64 +160,117 @@ priv fn desk_restore_result(mut s: DeskState) needs { std.sys.Fs, ui.WindowHost 
     }
     desk_dispose_refs(s.host, s.refs)
     s.form = desk_restore(entry.job)
+    // The same settings only give the same picture with the same seed.
+    s.reseed = false
+    s.advanced = !entry.job.embeddings.is_empty() || !entry.job.negative_embeddings.is_empty() || !entry.job.latents.is_empty()
     s.form.rgba = entry.rgba
     s.prompt = DeskPrompt { doc: ui.doc.Document.new(entry.prompt.clone(), ui.doc.HistoryLimit { edits: 256 }) }
     s.refs = move refs
     s.selected = 0
-    s.tab = .Compose
-    s.canvas = false
-    desk_note(mut s, "Restored settings and editable layers", false)
+    s.focus_mode = false
+    desk_note(mut s, "Prompt, settings and references restored. Seed kept.", false)
 }
 
-// Render status identifies the step about to run, so only credit earlier ones.
+// Layers give motion within a step; only whole steps are promised by the worker.
+priv fn desk_layer_fraction(text: str) -> f64 {
+    for part in text.split(" · ") {
+        if !part.starts_with("Transformer ") { continue }
+        let (layer, count) = desk_pair(part.split(" ")[1]) ?? return 0.0
+        return (layer - 1.0) / count
+    }
+    0.0
+}
+
+priv fn desk_pair(text: str) -> Option<(f64, f64)> {
+    let parts = text.split("/")
+    if parts.len() != 2 { return .None }
+    let a = std.num.parse_f64(parts[0]) ?? return .None
+    let b = std.num.parse_f64(parts[1]) ?? return .None
+    if a >= 1.0 && a <= b { .Some((a, b)) } else { .None }
+}
+
+// Render status identifies the step about to run, so only credit earlier ones. Guidance
+// runs the layers twice per step: never move backwards for the second pass.
 priv fn desk_fraction(text: str, prior: f32) -> f32 {
     if !(text.starts_with("Image ") || text.starts_with("Decoding image ")) { return prior }
     let parts = text.split(" ")
     let denoising = parts[0] == "Image"
     let page = if denoising { 1u64 } else { 2u64 }
     if page >= parts.len() { return prior }
-    let images = parts[page].split("/")
-    if images.len() != 2 { return prior }
-    let current = std.num.parse_f64(images[0]) ?? return prior
-    let count = std.num.parse_f64(images[1]) ?? return prior
+    let (current, count) = desk_pair(parts[page]) ?? return prior
     let done: f64 = 1.0
     if denoising {
         if parts.len() < 5 { return prior }
-        let steps = parts[4].split("/")
-        if steps.len() != 2 { return prior }
-        let step = std.num.parse_f64(steps[0]) ?? return prior
-        let n = std.num.parse_f64(steps[1]) ?? return prior
-        if !(step >= 1.0 && step <= n) { return prior }
-        done = (step - 1.0) / n
+        let (step, n) = desk_pair(parts[4]) ?? return prior
+        done = (step - 1.0 + desk_layer_fraction(text)) / n
     }
-    if !(current >= 1.0 && current <= count) { return prior }
-    ((current - 1.0 + done) / count).to_f32()
+    std.num.max(prior, ((current - 1.0 + done) / count).to_f32())
+}
+
+// How far conditioning has come, before the first step.
+priv fn desk_warmth(status: str) -> f32 {
+    if status.starts_with("Text encoder ") {
+        let (layer, count) = desk_pair(status.split(" ")[2]) ?? return 0.0
+        return (layer / count).to_f32()
+    }
+    if status.starts_with("Image ") || status.starts_with("VAE") || status.starts_with("Decoding") || status.starts_with("Writing") { 1.0 } else { 0.0 }
+}
+
+// The worker's status in the words of someone waiting for a picture.
+priv fn desk_phase(status: str) -> str {
+    let parts = status.split(" ")
+    if status.starts_with("Image ") && parts.len() >= 5 {
+        let (step, count) = desk_pair(parts[4]) ?? return status.clone()
+        let text = "Step ${step.to_u64()} of ${count.to_u64()}"
+        let (image, images) = desk_pair(parts[1]) ?? return move text
+        if images > 1.0 { text.push("  ·  image ${image.to_u64()} of ${images.to_u64()}") }
+        return move text
+    }
+    if status.starts_with("Starting") { return "Warming up" }
+    if status.starts_with("Decoding") || status.starts_with("VAE decoder") { return "Developing the image" }
+    if status.starts_with("Writing") { return "Saving" }
+    if status.starts_with("Reference") || status.starts_with("Loading") || status.starts_with("VAE") { return "Studying the references" }
+    "Reading the prompt"
+}
+
+priv fn desk_stopped(mut s: DeskState) {
+    s.folder = ""
+    s.progress = ""
+    s.stopping = false
 }
 
 priv fn desk_tick(mut s: DeskState) needs { std.sys.Fs, std.sys.Clock, WorkerHost, ui.WindowHost } fails { Fault } {
     if s.folder.is_empty() { return }
     let status = job_status(s.folder)
-    s.elapsed = (std.sys.Clock.now() - s.started) / 1000000000
+    let now = std.sys.Clock.now()
+    s.elapsed = (now - s.started) / 1000000000
     if status.starts_with("Done: ") {
-        s.folder = ""
-        s.progress = ""
-        s.stopping = false
+        desk_stopped(mut s)
         let record = std.mem.replace(mut s.pending, DeskRecord { job: Job {}, date: "" })
         let ix = s.history.len()
-        let path = record.job.output.clone()
+        // A replaced file is also what earlier runs of the same path now show.
+        for i in 0..ix {
+            if s.history[i].job.output == record.job.output { s.thumbnails[i].tried = false }
+        }
         s.history.push(move record)
-        desk_note(mut s, "Saved $path · ${desk_elapsed(s.elapsed)}", false)
+        s.thumbnails.push(DeskPhoto {})
+        desk_note(mut s, "Ready in ${desk_elapsed(s.elapsed)}", false)
         desk_history_save(s.history[ix])?
-        desk_open_result(mut s, ix, 0)?
+        // Do not pull someone away from what they opened in the meantime.
+        if s.screen == .Pending { desk_open_result(mut s, ix, 0)? } else { s.ready = true }
     } else if status.starts_with("Error: ") {
-        s.folder = ""
-        s.progress = ""
-        s.stopping = false
+        desk_stopped(mut s)
         desk_note(mut s, status[7..status.len()].clone(), status != "Error: Cancelled")
+        if s.screen == .Pending { desk_settle(mut s) }
     } else {
         if status != s.progress {
             s.fraction = desk_fraction(status, s.fraction)
             s.progress = move status
+        }
+        if s.progress.starts_with("Image ") && s.denoising == 0 { s.denoising = now }
+        if s.fraction > 0.04 && s.denoising != 0 {
+            let spent = (now - s.denoising).to_f32()
+            s.remaining = (spent * (1.0 - s.fraction) / s.fraction / 1000000000.0).to_u64() + 1
         }
     }
 }

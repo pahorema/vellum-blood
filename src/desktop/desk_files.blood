@@ -7,12 +7,19 @@ priv fn desk_upload(host: u64, p: Pixels) -> ui.ImageId needs { ui.WindowHost } 
 }
 
 priv fn desk_release(host: u64, photo: DeskPhoto) needs { ui.WindowHost } {
-    if !photo.texture.is_none() { let _ = ui.WindowHost.release_image(host, photo.texture.raw.to_u64()) }
+    for id in [photo.texture, photo.light] {
+        if !id.is_none() { let _ = ui.WindowHost.release_image(host, id.raw.to_u64()) }
+    }
 }
 
 priv fn desk_release_ref(host: u64, ref: DeskRef) needs { ui.WindowHost } {
     desk_release(host, ref.image)
     desk_release(host, ref.mask)
+}
+
+priv fn desk_retire(mut s: DeskState, move photo: DeskPhoto) needs { ui.WindowHost } {
+    desk_release(s.host, s.retired)
+    s.retired = move photo
 }
 
 priv fn desk_photo(host: u64, path: str, mask: bool) -> DeskPhoto needs { ui.WindowHost, std.sys.Fs } fails { Fault } {
@@ -27,20 +34,18 @@ priv fn desk_photo(host: u64, path: str, mask: bool) -> DeskPhoto needs { ui.Win
         p = resample_image(img, fit_w, fit_h)?
     }
     if mask { desk_convert_mask(mut p, true) }
-    DeskPhoto { path: path.clone(), width, height, texture: desk_upload(host, p)? }
+    let light = if mask { ui.ImageId.none() } else { desk_upload(host, desk_light(p))? }
+    DeskPhoto { path: path.clone(), width, height, texture: desk_upload(host, p)?, light }
 }
 
 priv fn desk_add(mut s: DeskState, path: str) needs { ui.WindowHost, std.sys.Fs } fails { Fault } {
     if desk_slots(s.refs) >= 10 { fail .Invalid("All 10 reference slots are in use. Each separate mask takes one slot.") }
-    if path.is_empty() { fail .Invalid("Enter an image path or choose Browse.") }
     let image = desk_photo(s.host, path, false)?
     s.refs.push(DeskRef { image: move image })
     let ix = s.refs.len() - 1
     desk_show_ref(mut s, ix)
-    s.source = ""
-    s.tab = .Compose
     s.markup = false
-    desk_note(mut s, "Image ${ix + 1} added", false)
+    s.focus_mode = false
 }
 
 priv fn desk_mask(mut s: DeskState, path: str) needs { ui.WindowHost, std.sys.Fs } fails { Fault } {
@@ -53,17 +58,14 @@ priv fn desk_mask(mut s: DeskState, path: str) needs { ui.WindowHost, std.sys.Fs
     desk_note(mut s, "Mask applied to image ${s.selected + 1}", false)
 }
 
-priv fn desk_remove(mut s: DeskState) needs { ui.WindowHost } {
-    let removed = s.refs.remove(s.selected) ?? return
-    desk_release_ref(s.host, removed)
-    s.lens = DeskLens {}
-    if s.refs.is_empty() {
-        s.selected = 0
-        s.screen = if s.output.path.is_empty() { .Welcome } else { .Output }
-        s.markup = false
-        s.canvas = false
-    } else {
-        s.selected = std.num.min(s.selected, s.refs.len() - 1)
+priv fn desk_remove(mut s: DeskState, ix: u64) needs { ui.WindowHost } {
+    let removed = s.refs.remove(ix) ?? return
+    let DeskRef { image, mask, .. } = move removed
+    desk_release(s.host, mask)
+    desk_retire(mut s, move image)
+    if s.selected > ix || s.selected == s.refs.len() { s.selected = std.num.max(1, s.selected) - 1 }
+    if s.screen == .Reference {
+        if s.refs.is_empty() { desk_settle(mut s) } else { s.lens = DeskLens {} }
     }
 }
 
@@ -85,9 +87,33 @@ priv fn desk_open_folder(mut b: DeskBrowser, path: str) needs { std.sys.Fs } fai
     b.page = 0
 }
 
-priv fn desk_pick(mut s: DeskState, purpose: DeskPick) needs { std.sys.Fs } fails { Fault } {
+priv fn desk_place(mut b: DeskBrowser, name: str, path: str, icon: DeskIcon) needs { std.sys.Fs } {
+    let dir = std.path.resolve(path) ?? return
+    if std.sys.Fs.exists(dir) ?? false { b.places.push(DeskPlace { name: name.clone(), path: move dir, icon }) }
+}
+
+// Pictures and Downloads under their localised names, as the desktop knows them.
+priv fn desk_places(mut b: DeskBrowser) needs { std.sys.Fs, std.sys.Env } {
+    b.places.clear()
+    let home = std.sys.Env.var("HOME") ?? "/"
+    desk_place(mut b, "Home", home, .Home)
+    let config = fetch_text("$home/.config/user-dirs.dirs") ?? ""
+    for line in config.lines() {
+        let parts = line.split("\"")
+        if parts.len() < 2 { continue }
+        let path = parts[1].replace("$$HOME", home)
+        if line.starts_with("XDG_PICTURES_DIR") { desk_place(mut b, "Pictures", path, .Picture) }
+        if line.starts_with("XDG_DOWNLOAD_DIR") { desk_place(mut b, "Downloads", path, .Download) }
+    }
+    desk_place(mut b, "Renders", "outputs", .Images)
+    desk_place(mut b, "Weights", "weights", .Model)
+    desk_place(mut b, "Vellum", ".", .Folder)
+}
+
+priv fn desk_pick(mut s: DeskState, purpose: DeskPick) needs { std.sys.Fs, std.sys.Env } fails { Fault } {
     s.modal = .Files
     s.browser.purpose = purpose
+    desk_places(mut s.browser)
     let path = match purpose {
         .Model | .Checkpoint | .Adapter => if std.sys.Fs.exists("weights") ?? false { "weights" } else { "." }
         .Folder => if std.sys.Fs.exists("outputs") ?? false { "outputs" } else { "." }
@@ -134,22 +160,35 @@ priv fn desk_scan(mut s: DeskState) needs { std.sys.Fs } {
     }
 }
 
+// Only files the purpose can open. Any other path can still be typed in full.
+priv fn desk_readable(purpose: DeskPick, name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    let kinds: Vec<str> = match purpose {
+        .Reference | .Mask => [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".tga", ".qoi", ".ppm"]
+        .Checkpoint => [".gguf", ".safetensors"]
+        .Model | .Folder => []
+        _ => [".safetensors"]
+    }
+    for kind in kinds { if lower.ends_with(kind) { return true } }
+    false
+}
+
 priv fn desk_matches(b: DeskBrowser, item: std.sys.DirEntry) -> bool {
     if !b.hidden && (item.hidden || item.name.starts_with(".")) { return false }
-    if b.purpose is .Model | .Folder && !(item.kind is .Dir | .Symlink) { return false }
-    b.search.is_empty() || item.name.contains(b.search)
+    if !(item.kind is .Dir | .Symlink) && !desk_readable(b.purpose, item.name) { return false }
+    b.search.is_empty() || std.text.ascii_lower_str(item.name).contains(std.text.ascii_lower_str(b.search))
 }
 
 priv fn desk_browser_title(purpose: DeskPick) -> str {
     match purpose {
-        .Reference => "Add a reference"
+        .Reference => "Add a reference image"
         .Mask => "Import a mask"
-        .Model => "Choose model folder"
-        .Adapter => "Load transformer LoRA"
+        .Model => "Choose the shared components folder"
+        .Adapter => "Add a LoRA"
         .Checkpoint => "Choose a GGUF file or transformer folder"
         .Embeddings => "Load prompt embeddings"
         .NegativeEmbeddings => "Load negative embeddings"
         .Latents => "Load initial latents"
-        .Folder => "Choose output folder"
+        .Folder => "Choose where images are saved"
     }
 }

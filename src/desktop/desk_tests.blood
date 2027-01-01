@@ -39,16 +39,28 @@ test "desk progress counts completed steps across a multi-image batch" {
     assert desk_fraction("Image 2/2 · step 3/8 · guidance", 0.0) == 0.625
     assert desk_fraction("Decoding image 2/4", 0.0) == 0.5
     assert desk_fraction("Writing image.png", 0.5) == 0.5
+    // Layers move the bar within a step, and the second guidance pass never rewinds it.
+    assert desk_fraction("Image 1/1 · step 2/4 · Transformer 17/32 · reusing prefix", 0.0) == 0.375
+    assert desk_fraction("Image 1/1 · step 2/4 · Transformer 1/32", 0.375) == 0.375
+    assert desk_phase("Image 2/3 · step 4/8 · Transformer 1/32") == "Step 4 of 8  ·  image 2 of 3"
+}
+
+priv fn desk_wrap_columns(doc: ui.doc.Document, width: f32) -> Vec<DeskLine> {
+    desk_wrap(doc.text(), width) { a, b => std.text.str_width_range(doc.text(), a, b).to_f32() }
+}
+
+priv fn desk_hit_column(doc: ui.doc.Document, line: DeskLine, x: f32) -> u64 {
+    desk_hit(doc.text(), line, x) { a, b => std.text.str_width_range(doc.text(), a, b).to_f32() }
 }
 
 test "desk multiline editor keeps clusters and line offsets intact" {
     let p = DeskPrompt {}
     desk_insert(mut p, "é书e\u{301}\nA long line")
-    let lines = desk_wrap(p.doc.text(), 5)
+    let lines = desk_wrap_columns(p.doc, 5.0)
     assert lines.len() == 4
     assert lines[0].end == 8
-    assert desk_hit(p.doc.text(), lines[0], 2) == 2
-    assert desk_hit(p.doc.text(), lines[0], 3) == 5
+    assert desk_hit_column(p.doc, lines[0], 1.9) == 2
+    assert desk_hit_column(p.doc, lines[0], 2.1) == 5
     assert desk_word(p.doc.text(), 8, true, false) == 5
     p.selection = ui.doc.Selection { anchor: 8, caret: 5 }
     desk_insert(mut p, "!")
@@ -58,8 +70,18 @@ test "desk multiline editor keeps clusters and line offsets intact" {
     desk_apply(mut p, .Redo)
     assert p.doc.text() == "é书!\nA long line"
     desk_append(mut p, "More")
-    let wrapped = desk_wrap(p.doc.text(), 6)
+    let wrapped = desk_wrap_columns(p.doc, 6.0)
     assert desk_scroll_top(p, wrapped, 2) == wrapped.len() - 2
+}
+
+test "desk wrapping hangs blanks, splits long words and always advances" {
+    let cases: [(str, f32, u64); 6] = [("", 5.0, 1), ("ab   cd", 2.0, 2), ("abcdefgh", 3.0, 3), ("书书书", 1.0, 3), ("a\t\tb", 1.0, 2), ("one\n\n", 9.0, 3)]
+    for (text, width, count) in cases {
+        let lines = desk_wrap_columns(ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit { edits: 1 }), width)
+        assert lines.len() == count
+        assert lines[0].start == 0 && lines[lines.len() - 1].end == text.len()
+        for i in 1..lines.len() { assert lines[i].start >= lines[i - 1].end && lines[i].start > lines[i - 1].start }
+    }
 }
 
 priv fn desk_event(kind: ui.DragKind, x: f32, y: f32) -> ui.DragEvent {
@@ -145,112 +167,163 @@ priv fn desk_test_input(mut scene: ui.Scene<DeskMsg>, mut state: DeskState, move
     if !events.is_empty() { scene.invalidate() }
 }
 
+priv fn desk_press(mut scene: ui.Scene<DeskMsg>, mut state: DeskState, id: ui.Id)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost, WorkerHost } fails { Fault } {
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, desk_view)
+    // Controls that are still fading in cannot be pressed yet.
+    desk_test_input(mut scene, mut state, .Tick { now_ns: scene.now_ns + 1000000000 })?
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, desk_view)
+    let at = scene.rect_of(id) ?? fail .Invalid("The control is not on screen")
+    desk_test_input(mut scene, mut state, .Down { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5 })?
+    desk_test_input(mut scene, mut state, .Up { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5 })?
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, desk_view)
+}
+
 test "desk pointer keyboard and paint gestures route to the right layer" {
     provide { std.sys.Host, ui.WindowHost, WorkerHost } {
         let s = DeskState { executable: "", refs: [desk_test_ref("ref")], screen: .Reference, markup: true }
         let shell = ui.FakeShell {}
-        let scene = ui.Scene.open<DeskMsg>(768, 1040.0, 780.0)
+        let scene = ui.Scene.open<DeskMsg>(1024, 1040.0, 780.0)
         let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}, desk_view)
-        let body = ui.key("studio").child("main").child("workspace")
-        let prompt = scene.rect_of(body.child("sidebar").child("compose").child("description").child("prompt")) ?? ui.Rect.zero()
-        desk_test_input(mut scene, mut s, .Down { x: prompt.x + 14.0, y: prompt.y + 16.0 })?
-        desk_test_input(mut scene, mut s, .Up { x: prompt.x + 14.0, y: prompt.y + 16.0 })?
+        let main = ui.key("studio").child("main")
+        desk_press(mut scene, mut s, desk_prompt_id())?
         desk_test_input(mut scene, mut s, .Commit { text: "Fleur" })?
         desk_test_input(mut scene, mut s, .Key { key: .Enter })?
         desk_test_input(mut scene, mut s, .Commit { text: "花" })?
         assert s.prompt.doc.text() == "Fleur\n花"
         let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}, desk_view)
-        let paper = scene.rect_of(body.child("stage").child("viewport").child("paper")) ?? ui.Rect.zero()
+        let sheet = main.child("body").child("desk").child("stage").child("viewport").child("paper")
+        let paper = scene.rect_of(sheet) ?? ui.Rect.zero()
         let x = paper.x + paper.w * 0.5
         let y = paper.y + paper.h * 0.5
         desk_test_input(mut scene, mut s, .Down { x, y })?
         desk_test_input(mut scene, mut s, .Move { x: x + 24.0, y })?
         desk_test_input(mut scene, mut s, .Up { x: x + 30.0, y })?
         assert s.refs[0].sketch.depth == 1
-        assert s.refs[0].sketch.marks[0].points[0].x == 8.0
+        assert (s.refs[0].sketch.marks[0].points[0].x - 8.0).abs() < 0.001
         assert s.refs[0].sketch.marks[0].points.len() == 2
         desk_test_input(mut scene, mut s, .Key { key: .Char('z'), mods: ui.Mods { cmd: true } })?
         assert s.refs[0].sketch.depth == 0
-        let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}, desk_view)
-        let zoom = scene.rect_of(body.child("stage").child("toolbar").child("zoom")) ?? ui.Rect.zero()
-        desk_test_input(mut scene, mut s, .Down { x: zoom.x + 15.0, y: zoom.y + 15.0 })?
-        desk_test_input(mut scene, mut s, .Up { x: zoom.x + 15.0, y: zoom.y + 15.0 })?
+        desk_press(mut scene, mut s, main.child("bar").child("view").child("zoom"))?
         assert s.lens.zoom == 2.0
-        let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}, desk_view)
-        let enlarged = scene.rect_of(body.child("stage").child("viewport").child("paper")) ?? ui.Rect.zero()
+        let enlarged = scene.rect_of(sheet) ?? ui.Rect.zero()
         assert enlarged.w == 2.0 * paper.w && enlarged.h == 2.0 * paper.h
         let offset = enlarged.x + enlarged.w * 0.6
         desk_test_input(mut scene, mut s, .Down { x: offset, y })?
         desk_test_input(mut scene, mut s, .Up { x: offset, y })?
         assert (s.refs[0].sketch.marks[0].points[0].x - 9.6).abs() < 0.001
+        desk_press(mut scene, mut s, main.child("bar").child("view").child("minus"))?
+        assert s.lens.zoom == 1.0 && s.lens.x == 0.5
     }
 }
 
-test "desk inspector tabs expose editable sampling and model choices" {
+test "desk panels edit settings beside a live prompt" {
     provide { std.sys.Host, ui.WindowHost, WorkerHost } {
         provide { std.sys.MemFs } {
             let state = DeskState { executable: "" }
-            let shell = ui.FakeShell {}
-            let scene = ui.Scene.open<DeskMsg>(768, 1280.0, 910.0)
-            let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, desk_view)
-            let side = ui.key("studio").child("main").child("workspace").child("sidebar")
-            let tabs = side.child("tabs")
-            let sampling = scene.rect_of(tabs.child("Sampling")) ?? ui.Rect.zero()
-            let models = scene.rect_of(tabs.child("Models")) ?? ui.Rect.zero()
-            desk_test_input(mut scene, mut state, .Down { x: sampling.x + sampling.w * 0.5, y: sampling.y + 15.0 })?
-            desk_test_input(mut scene, mut state, .Up { x: sampling.x + sampling.w * 0.5, y: sampling.y + 15.0 })?
-            assert state.tab == .Sampling
-            let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, desk_view)
-            let seed = scene.rect_of(side.child("sampling").child("params").child("seed").child("seed").child("value")) ?? ui.Rect.zero()
-            assert seed.w > 120.0 && seed.h >= 28.0
-            desk_test_input(mut scene, mut state, .Down { x: seed.x + 12.0, y: seed.y + 15.0 })?
-            desk_test_input(mut scene, mut state, .Up { x: seed.x + 12.0, y: seed.y + 15.0 })?
+            let scene = ui.Scene.open<DeskMsg>(1024, 1280.0, 910.0)
+            let chips = ui.key("studio").child("main").child("body").child("desk").child("dock").child("chips")
+            let place = ui.key("studio").child("panels").child("place")
+            desk_press(mut scene, mut state, chips.child("tuning"))?
+            assert state.panel == .Tuning && state.reseed
+            let seed = place.child("tuning").child("body").child("first").child("seed").child("entry").child("value")
+            desk_press(mut scene, mut state, seed)?
             desk_test_input(mut scene, mut state, .Key { key: .Char('a'), mods: ui.Mods { cmd: true } })?
             desk_test_input(mut scene, mut state, .Commit { text: "128" })?
-            assert state.form.seed == "128"
-            desk_test_input(mut scene, mut state, .Down { x: models.x + models.w * 0.5, y: models.y + 15.0 })?
-            desk_test_input(mut scene, mut state, .Up { x: models.x + models.w * 0.5, y: models.y + 15.0 })?
-            assert state.tab == .Models
-            let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, desk_view)
-            let standard = scene.rect_of(side.child("models").child("model").child("variant").child("standard")) ?? ui.Rect.zero()
-            desk_test_input(mut scene, mut state, .Down { x: standard.x + 30.0, y: standard.y + 15.0 })?
-            desk_test_input(mut scene, mut state, .Up { x: standard.x + 30.0, y: standard.y + 15.0 })?
+            assert state.form.seed == "128" && !state.reseed
+            // The dock stays live: another control swaps the panel, the prompt takes text.
+            desk_press(mut scene, mut state, chips.child("model"))?
+            assert state.panel == .Model
+            let variant = place.child("model").child("body").child("variant")
+            desk_press(mut scene, mut state, variant.child("standard"))?
             assert !state.form.turbo && state.form.seed == "128"
             assert state.form.transformer.ends_with("qwen-image-2.1-Q4_K_M.gguf")
-            let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, desk_view)
-            let turbo = side.child("models").child("model").child("variant").child("turbo")
-            desk_test_input(mut scene, mut state, .Focus(turbo))?
+            desk_test_input(mut scene, mut state, .Focus(variant.child("turbo")))?
             desk_test_input(mut scene, mut state, .Key { key: .Enter })?
             assert state.form.turbo && state.form.transformer.ends_with("qwen-image-2.1-turbo-Q4_K_M.gguf")
+            desk_press(mut scene, mut state, desk_prompt_id())?
+            desk_test_input(mut scene, mut state, .Commit { text: "Dusk" })?
+            assert state.prompt.doc.text() == "Dusk" && state.panel == .Model
+            // A press on the stage only closes the panel.
+            desk_test_input(mut scene, mut state, .Down { x: 1200.0, y: 200.0 })?
+            desk_test_input(mut scene, mut state, .Up { x: 1200.0, y: 200.0 })?
+            assert state.panel == .None && state.screen == .Welcome
         }
     }
 }
 
-test "desk wide and compact views keep the primary action and canvas visible" {
+test "desk examples keep typed work, replace each other and leave shortcuts intact" {
+    provide { std.sys.Host, ui.WindowHost, WorkerHost } {
+        let s = DeskState { executable: "" }
+        desk_insert(mut s.prompt, "Evening light")
+        desk_insert_aid(mut s, .Example(1))
+        assert s.prompt.doc.text().starts_with("Evening light\n") && s.prompt.doc.text().contains("origami fox")
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<DeskMsg>(1024, 1240.0, 850.0)
+        let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}, desk_view)
+        desk_test_input(mut scene, mut s, .Focus(desk_prompt_id()))?
+        desk_test_input(mut scene, mut s, .Key { key: .Char('z'), mods: ui.Mods { cmd: true } })?
+        assert s.prompt.doc.text() == "Evening light"
+        desk_test_input(mut scene, mut s, .Key { key: .Char('3'), mods: ui.Mods { cmd: true } })?
+        assert s.panel == .Tuning && s.prompt.doc.text() == "Evening light"
+        desk_replace(mut s.prompt, "")
+        desk_insert_aid(mut s, .Example(0))
+        desk_insert_aid(mut s, .Example(2))
+        assert s.prompt.doc.text().starts_with("An astronaut") && !s.prompt.doc.text().contains("sailboat")
+    }
+}
+
+test "desk thumbnails skip missing files and fill the strip before the open library page" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        let s = DeskState { executable: "" }
+        for i in 0..DESK_STRIP + 2 {
+            s.history.push(DeskRecord { job: Job { output: "missing-$i.png" }, date: "now", prompt: if i == 0 { "A Lighthouse" } else { "A pier" } })
+            s.thumbnails.push(DeskPhoto {})
+        }
+        assert desk_wanted(s) == .Some(DESK_STRIP + 1)
+        for _i in 0..DESK_STRIP { desk_next_thumbnail(mut s) }
+        assert s.thumbnails[2].tried && s.thumbnails[2].texture.is_none() && !s.thumbnails[1].tried
+        assert desk_wanted(s).is_none()
+        s.screen = .Library
+        s.find = "lighthouse"
+        assert desk_library(s) == [0] && desk_wanted(s) == .Some(0)
+    }
+}
+
+test "desk wide and compact views keep the prompt, the action and the picture visible" {
     let s = DeskState { executable: "" }
     let shell = ui.FakeShell {}
-    let wide = ui.Scene.open<DeskMsg>(768, 1240.0, 850.0)
-    let _ = wide.step_outline_with(s, mut shell, ui.OutlineText {}, desk_view)
     let main = ui.key("studio").child("main")
-    let body = main.child("workspace")
-    let side = body.child("sidebar")
-    let run = side.child("run").child("generate")
-    let action = wide.rect_of(run) ?? ui.Rect.zero()
-    let title = wide.rect_of(run.child("label")) ?? ui.Rect.zero()
-    assert (title.x + title.w * 0.5 - action.x - action.w * 0.5).abs() <= 1.0
-    assert (title.y + title.h * 0.5 - action.y - action.h * 0.5).abs() <= 1.0
-    let image = wide.rect_of(body.child("stage").child("viewport").child("paper")) ?? ui.Rect.zero()
-    let prompt = wide.rect_of(side.child("compose").child("description").child("prompt")) ?? ui.Rect.zero()
-    assert action.w >= 300.0 && action.y + action.h <= 850.0
-    assert image.x > action.x + action.w && image.w > 520.0 && image.y + image.h <= 850.0
-    assert prompt.w >= 300.0 && prompt.h >= 95.0 && prompt.y + prompt.h < action.y
-    let small = ui.Scene.open<DeskMsg>(768, 420.0, 540.0)
-    s.canvas = true
-    s.screen = .Reference
-    s.refs.push(desk_test_ref("input.png"))
-    s.markup = true
-    let _ = small.step_outline_with(s, mut shell, ui.OutlineText {}, desk_view)
-    let paper = small.rect_of(main.child("stage").child("viewport").child("paper")) ?? ui.Rect.zero()
-    let button = small.rect_of(main.child("run").child("generate")) ?? ui.Rect.zero()
-    assert paper.w >= 80.0 && paper.y + paper.h < button.y && button.y + button.h <= 540.0
+    let run = main.child("body").child("desk").child("dock").child("chips").child("generate")
+    let paper = main.child("body").child("desk").child("stage").child("viewport").child("paper")
+    let sizes: [(f32, f32); 3] = [(1280.0, 880.0), (993.0, 1206.0), (420.0, 560.0)]
+    for (w, h) in sizes {
+        let scene = ui.Scene.open<DeskMsg>(1024, w, h)
+        s.screen = .Welcome
+        s.refs.clear()
+        let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}, desk_view)
+        let action = scene.rect_of(run) ?? ui.Rect.zero()
+        let prompt = scene.rect_of(desk_prompt_id()) ?? ui.Rect.zero()
+        assert action.w >= 90.0 && action.x + action.w <= w && action.y + action.h <= h
+        assert prompt.w >= 300.0 && prompt.h >= 50.0 && prompt.y + prompt.h < action.y
+        // Ten references and markup are the tightest the stage gets.
+        for i in 0..10 { s.refs.push(desk_test_ref("$i.png")) }
+        s.screen = .Reference
+        for markup in [false, true] {
+            s.markup = markup
+            scene.invalidate()
+            let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}, desk_view)
+            let image = scene.rect_of(paper) ?? ui.Rect.zero()
+            let dock = scene.rect_of(main.child("body").child("desk").child("dock")) ?? ui.Rect.zero()
+            let bar = scene.rect_of(main.child("body").child("desk").child("stage").child("bar")) ?? ui.Rect.zero()
+            assert image.w >= 120.0 && image.y >= 50.0 && image.y + image.h <= bar.y && bar.y + bar.h <= dock.y
+            assert dock.x >= 0.0 && dock.x + dock.w <= w && dock.y + dock.h <= h
+            if markup {
+                let row = main.child("body").child("desk").child("stage").child("bar")
+                let done = scene.rect_of(row.child("done")) ?? scene.rect_of(row.child("rows").child("first").child("done")) ?? ui.Rect.zero()
+                assert done.w > 0.0 && done.x + done.w <= w
+            }
+        }
+    }
 }

@@ -1,0 +1,180 @@
+namespace studio
+
+priv const DESK_EDGE: f32 = 16.0
+priv const DESK_DOCK: f32 = 920.0
+priv const DESK_TOP: f32 = 58.0
+priv const DESK_CHIP: f32 = 40.0
+
+// Geometry shared by the dock, the stage above it and the panels that open from it.
+priv struct DeskFrame {
+    w: f32
+    h: f32
+    // Width of the strip of past renders, or 0. The dock centres in what is left, like the stage.
+    side: f32
+    dock_w: f32
+    dock_h: f32
+    tray: f32
+    grid: DeskGrid
+    lines: Vec<DeskLine>
+}
+
+priv fn desk_frame(mut v: ui.View<DeskMsg>, s: DeskState) -> DeskFrame {
+    let w = v.width()
+    let h = v.height()
+    let strip = w >= 720.0 && !s.focus_mode && (!s.history.is_empty() || !s.folder.is_empty())
+    let side = if strip { DESK_STRIP_W + DESK_EDGE } else { 0.0 }
+    let dock_w = std.num.min(w - side - 2.0 * DESK_EDGE, DESK_DOCK)
+    let inner = dock_w - 32.0
+    let width = inner - 48.0
+    let font = ui.Font.sized(DESK_PROMPT_PT, DESK_BODY)
+    let text: view str = s.prompt.doc.text()
+    let lines = desk_wrap(text, width) { a, b => v.measure_text(text[a..b], font) }
+    let most = std.num.clamp(h * 0.26 / DESK_LINE, 2.0, 9.0).to_u64()
+    let rows = std.num.clamp(lines.len(), 2, most)
+    let n = s.refs.len()
+    let tray = if n == 0 { 0.0 } else { std.num.min(56.0, (inner - 8.0 * n.to_f32()) / (n + 1).to_f32()) }
+    let dock_h = 14.0 + (if n == 0 { 0.0 } else { tray + 12.0 }) + rows.to_f32() * DESK_LINE + 12.0 + DESK_CHIP + 14.0
+    DeskFrame { w, h, side, dock_w, dock_h, tray, grid: DeskGrid { width, rows }, lines: move lines }
+}
+
+// Image, canvas, model, tuning, output. Fixed widths keep the dock still while values
+// change, and tell each panel where its control is.
+priv fn desk_chip_widths(dock_w: f32) -> [f32; 5] {
+    if dock_w >= 760.0 { [40.0, 164.0, 118.0, 124.0, 40.0] }
+    else if dock_w >= 560.0 { [40.0, 84.0, 112.0, 40.0, 40.0] }
+    else { [40.0, 76.0, 40.0, 40.0, 40.0] }
+}
+
+priv fn desk_chip_left(dock_w: f32, panel: DeskPanel) -> f32 {
+    let widths = desk_chip_widths(dock_w)
+    let before: u64 = match panel { .Canvas => 1, .Model => 2, .Tuning => 3, .Output => 4, _ => 0 }
+    let x: f32 = 16.0
+    for i in 0..before { x += widths[i] + 6.0 }
+    x
+}
+
+priv fn desk_ratio_shape(mut v: ui.View<DeskMsg>, w: f32, h: f32, side: f32, rgb: u32) {
+    let frame = desk_fit(w, h, side, side)
+    let edge = v.style(ui.Style { radius: 2.5, border_w: 1.6, border: .Some(desk_c(rgb)) })
+    v.row("shape", ui.Box { w: desk_fixed(side), h: desk_fixed(side), align: .Center, justify: .Center }) { mut v =>
+        v.rect("edge", ui.Box { w: desk_fixed(frame.w), h: desk_fixed(frame.h), style: edge })
+    }
+}
+
+priv fn desk_chip(mut v: ui.View<DeskMsg>, s: DeskState, panel: DeskPanel, key: str, title: str, width: f32, body: |mut ui.View<DeskMsg>| -> ()) {
+    let id = v.scope_id().child(key)
+    let open = s.panel == panel
+    let (style, _) = desk_tone(mut v, if open { .Picked } else { .Soft }, 12.0)
+    v.stack(key, ui.Box { w: desk_fixed(width), h: desk_fixed(DESK_CHIP), style }) { mut v =>
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v => body(mut v) }
+        if !open && v.is_hovered(id) { desk_tip(mut v, title, width, .Above) }
+    }
+    v.on_click(.Panel(panel))
+    v.describe_label(title)
+    v.describe(if open { ui.EXPANDED } else { 0 }, "")
+}
+
+priv fn desk_chips(mut v: ui.View<DeskMsg>, s: DeskState, f: DeskFrame) {
+    let widths = desk_chip_widths(f.dock_w)
+    let form: view DeskForm = s.form
+    v.row("chips", ui.Box { h: desk_fixed(DESK_CHIP), align: .Center, gap: 6.0 }) { mut v =>
+        desk_icon_button(mut v, "image", "Add a reference image · Ctrl O", .AddImage, .Soft, .Pick(.Reference), .Above, DESK_CHIP)
+        desk_chip(mut v, s, .Canvas, "canvas", "Canvas size · Ctrl 1", widths[1]) { mut v =>
+            let ratio = desk_selected_ratio(form)
+            let (name, _, _) = desk_ratio(ratio ?? 7)
+            let w = std.num.parse_f64(form.width) ?? 1.0
+            let h = std.num.parse_f64(form.height) ?? 1.0
+            if w > 0.0 && h > 0.0 { desk_ratio_shape(mut v, w.to_f32(), h.to_f32(), 17.0, DESK_SOFT) } else { desk_icon(mut v, .Picture, DESK_SOFT) }
+            desk_label(mut v, if ratio.is_some() { name } else { "Custom" }, 13.5, DESK_MEDIUM, DESK_TEXT)
+            if widths[1] > 120.0 && w > 0.0 && ratio.is_some() { desk_label(mut v, "${desk_ellipsis(form.width, 5)} × ${desk_ellipsis(form.height, 5)}", 13.0, DESK_BODY, DESK_SOFT) }
+        }
+        desk_chip(mut v, s, .Model, "model", "Model · Ctrl 2", widths[2]) { mut v =>
+            desk_icon(mut v, if form.turbo { .Bolt } else { .Layers }, DESK_SOFT)
+            if widths[2] > 60.0 { desk_label(mut v, if form.turbo { "Turbo" } else { "Standard" }, 13.5, DESK_MEDIUM, DESK_TEXT) }
+        }
+        desk_chip(mut v, s, .Tuning, "tuning", "Seed, steps, guidance · Ctrl 3", widths[3]) { mut v =>
+            desk_icon(mut v, .Sliders, DESK_SOFT)
+            if widths[3] > 60.0 {
+                let steps = if !form.sigmas.trim().is_empty() { "Custom" } else if form.turbo { "8 steps" } else { "${desk_ellipsis(form.steps, 4)} steps" }
+                desk_label(mut v, steps, 13.5, DESK_MEDIUM, DESK_TEXT)
+            }
+        }
+        desk_chip(mut v, s, .Output, "output", "Saving · Ctrl 4", widths[4]) { mut v => desk_icon(mut v, .Output, DESK_SOFT) }
+        v.space()
+        let room = if f.dock_w >= 560.0 { 146.0 } else { 90.0 }
+        if s.folder.is_empty() { desk_generate_button(mut v, form, room) }
+        else {
+            let title = if s.stopping { "Stopping…" } else if room > 100.0 { "Cancel  ·  ${(s.fraction * 100.0).to_u64()}%" } else { "Cancel" }
+            desk_button(mut v, "stop", title, desk_fixed(room), DESK_CHIP, .Danger, .Stop)
+        }
+    }
+}
+
+priv fn desk_generate_button(mut v: ui.View<DeskMsg>, f: DeskForm, width: f32) {
+    let (style, ink) = desk_tone(mut v, .Paper, 12.0)
+    let label = v.style(ui.Style { color: .Some(desk_c(ink)), font: ui.Font.sized(14.5, DESK_BOLD), text_trim: .Cap })
+    let title = if f.prompt_batch { "Generate all" } else if f.count.trim() != "1" && !f.count.trim().is_empty() && width > 100.0 { "Generate ${desk_ellipsis(f.count.trim(), 4)}" } else { "Generate" }
+    v.row("generate", ui.Box { w: desk_fixed(width), h: desk_fixed(DESK_CHIP), align: .Center, justify: .Center, gap: 8.0, style }) { mut v =>
+        v.text("label", title, label)
+        if width > 100.0 { desk_icon_at(mut v, .Enter, 16.0, 0x7d776c) }
+    }
+    v.on_click(.Generate)
+    v.describe_label("$title · Ctrl Enter")
+}
+
+priv fn desk_tray(mut v: ui.View<DeskMsg>, s: DeskState, side: f32) {
+    v.row("tray", ui.Box { h: desk_fixed(side), gap: 8.0, align: .Center }) { mut v =>
+        for i in 0..s.refs.len() {
+            let on = s.screen == .Reference && s.selected == i
+            let here = v.scope_id().index(i)
+            v.stack_ix(i, ui.Box { w: desk_fixed(side), h: desk_fixed(side) }) { mut v =>
+                let frame = v.style(ui.Style {
+                    radius: 11.0, clip_children: true, bg: .Some(desk_veil(0.08)), border_w: 2.0, animate: true, fade_enter: true
+                    border: .Some(if on { desk_c(DESK_PAPER) } else { desk_veil(0.10) }), hover_border: .Some(desk_veil(0.45))
+                })
+                v.stack("open", ui.Box { w: desk_fixed(side), h: desk_fixed(side), style: frame }) { mut v => desk_cover(mut v, s.refs[i].image, side) }
+                v.on_click(.Reference(i))
+                v.describe_label("Show image ${i + 1}")
+                v.describe_radio(on)
+                v.row("badge", ui.Box { h: .Fill, align: .End, pad: ui.Insets.all(5.0) }) { mut v =>
+                    v.decorative()
+                    let tag = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0d, 0.8)), radius: 5.0 })
+                    v.row("tag", ui.Box { w: .Hug, h: desk_fixed(17.0), pad: ui.Insets.xy(5.0, 0.0), align: .Center, style: tag }) { mut v =>
+                        desk_label(mut v, if desk_has_layer(s.refs[i], true) { "${i + 1} + mask" } else { "${i + 1}" }, 11.0, DESK_BOLD, DESK_TEXT)
+                    }
+                }
+                if v.hover_within(here) {
+                    v.row("corner", ui.Box { justify: .End, pad: ui.Insets.all(4.0) }) { mut v =>
+                        let round = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0d, 0.86)), hover_bg: .Some(desk_c(DESK_PRESS)), corners: .Circle, fade_enter: true })
+                        v.row("drop", ui.Box { w: desk_fixed(20.0), h: desk_fixed(20.0), align: .Center, justify: .Center, style: round }) { mut v =>
+                            desk_icon_at(mut v, .Close, 12.0, DESK_TEXT)
+                        }
+                        v.on_click(.Remove(i))
+                        v.describe_label("Remove image ${i + 1}")
+                    }
+                }
+            }
+        }
+        if desk_slots(s.refs) < 10 { desk_icon_button(mut v, "more", "Add another image", .Plus, .Soft, .Pick(.Reference), .Above, side) }
+    }
+}
+
+priv fn desk_dock(mut v: ui.View<DeskMsg>, s: DeskState, f: DeskFrame) {
+    let glass = v.style(desk_glass(24.0))
+    v.col("dock", ui.Box { w: desk_fixed(f.dock_w), h: desk_fixed(f.dock_h), gap: 12.0, pad: ui.Insets.xy(16.0, 14.0), style: glass }) { mut v =>
+        if !s.folder.is_empty() {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(24.0, 0.0, (f.dock_w - 48.0) * std.num.max(0.01, s.fraction), 2.0), fill: desk_c(DESK_APRICOT), radius: 1.0 })
+        }
+        if !s.refs.is_empty() { desk_tray(mut v, s, f.tray) }
+        v.row("write", ui.Box { gap: 8.0 }) { mut v =>
+            let hint = match s.refs.len() {
+                0 => if f.dock_w > 560.0 { "Describe the picture: subject, light, style, lettering in quotes…" } else { "Describe the picture…" }
+                1 => "Describe the change to make to image 1…"
+                _ => "Describe how to combine image 1, image 2…"
+            }
+            v.col("page", ui.Box { h: .Hug }) { mut v => desk_prompt_view(mut v, s.prompt, f.lines, f.grid, hint) }
+            desk_icon_button(mut v, "helpers", "Prompt helpers", .Wand, if s.panel == .Helpers { .Picked } else { .Quiet }, .Panel(.Helpers), .Above)
+        }
+        desk_chips(mut v, s, f)
+    }
+}

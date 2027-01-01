@@ -1,0 +1,84 @@
+namespace studio
+
+priv fn desk_example(ix: u64) -> (str, str) {
+    match ix {
+        0 => ("Afterglow", "Woodblock print")
+        1 => ("Paper fox", "Studio still life")
+        2 => ("In orbit", "Cinematic portrait")
+        _ => ("Stillwater", "Travel poster")
+    }
+}
+
+priv fn desk_assets(executable: str) -> str needs { std.sys.Fs } {
+    let binary = std.path.resolve(executable) ?? executable.clone()
+    std.path.join(std.path.parent(std.path.parent(binary) ?? ".") ?? ".", "assets")
+}
+
+// One print per turn, so the window is usable at once and they land one after another.
+priv fn desk_next_print(mut s: DeskState) needs { std.sys.Fs, ui.WindowHost } {
+    let i = s.printed
+    if i >= 4 { return }
+    s.printed += 1
+    let names: [str; 3] = ["afterglow.jpg", "folds.jpg", "orbit.jpg"]
+    let angles: [f32; 4] = [-5.5, 2.5, -2.0, 5.0]
+    let art = if i == 3 { desk_print(600, 450) } else { load_pixels(std.path.join(desk_assets(s.executable), names[i])) ?? return }
+    s.lights[i] = desk_upload(s.host, desk_light(art)) ?? ui.ImageId.none()
+    if art.width != 600 {
+        let src = image.Image { w: art.width.to_u32(), h: art.height.to_u32(), pixels: move art.rgba }
+        art = resample_image(src, 600, 450) ?? return
+    }
+    s.prints[i] = desk_upload(s.host, desk_tilt(art, angles[i])) ?? ui.ImageId.none()
+}
+
+priv const DESK_STRIP: u64 = 32
+priv const DESK_PAGE: u64 = 24
+
+// History entries matching the library search, newest first.
+priv fn desk_library(s: DeskState) -> Vec<u64> {
+    let want = std.text.ascii_lower_str(s.find.trim())
+    let hits: Vec<u64> = []
+    for i in 0..s.history.len() {
+        let ix = s.history.len() - 1 - i
+        if want.is_empty() || std.text.ascii_lower_str(s.history[ix].prompt).contains(want) { hits.push(ix) }
+    }
+    move hits
+}
+
+// The next thumbnail someone can see: the strip first, then the open library page.
+priv fn desk_wanted(s: DeskState) -> Option<u64> {
+    let n = s.thumbnails.len()
+    for i in 0..std.num.min(n, DESK_STRIP) {
+        if !s.thumbnails[n - 1 - i].tried { return .Some(n - 1 - i) }
+    }
+    if s.screen != .Library { return .None }
+    let hits = desk_library(s)
+    let start = s.library_page * DESK_PAGE
+    for i in start..std.num.min(hits.len(), start + DESK_PAGE) {
+        if !s.thumbnails[hits[i]].tried { return .Some(hits[i]) }
+    }
+    .None
+}
+
+priv fn desk_thumbnail(host: u64, path: str) -> DeskPhoto needs { std.sys.Fs, ui.WindowHost } fails { Fault } {
+    let pixels = load_pixels(path)?
+    let width = pixels.width
+    let height = pixels.height
+    let side = std.num.max(width, height)
+    if side > 384 {
+        let w = std.num.max(1, width * 384 / side)
+        let h = std.num.max(1, height * 384 / side)
+        let src = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels.rgba }
+        let img = image.resample(src, w.to_u32(), h.to_u32(), .Box) ?? fail .Invalid("Cannot resize $path")
+        pixels = Pixels { width: w, height: h, rgba: move img.pixels }
+    }
+    DeskPhoto { width, height, texture: desk_upload(host, pixels)?, tried: true }
+}
+
+// At most one per turn. A missing file keeps its place and stays selectable, so opening
+// the run reports the precise error.
+priv fn desk_next_thumbnail(mut s: DeskState) needs { std.sys.Fs, ui.WindowHost } {
+    let .Some(ix) = desk_wanted(s) else { return }
+    let thumb = desk_thumbnail(s.host, s.history[ix].job.output) ?? DeskPhoto { tried: true }
+    desk_release(s.host, s.thumbnails[ix])
+    s.thumbnails[ix] = move thumb
+}
