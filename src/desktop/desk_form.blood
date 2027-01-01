@@ -2,7 +2,7 @@ namespace studio
 
 @derive(Copy, Eq)
 priv enum DeskField {
-    Negative, Checkpoint, Model, Output, Steps, Seed, Count, Width, Height, Resolution,
+    Negative, Checkpoint, Model, TextEncoder, Mmproj, Output, Steps, Seed, Count, Width, Height, Resolution,
     Guidance, Sigmas, Embeddings, NegativeEmbeddings, Latents, Folder, Search, Find, Lettering, Style, Strength(u64)
 }
 
@@ -19,8 +19,10 @@ priv struct DeskForm {
     adapters: Vec<DeskAdapter> = []
     prompt_batch: bool = false
     turbo: bool = true
-    model: str = "weights/Qwen-Image-2.1-Turbo"
-    transformer: str = "weights/Qwen-Image-2.1-Turbo-GGUF/qwen-image-2.1-turbo-Q4_K_M.gguf"
+    model: str = SHARED_MODEL
+    transformer: str = DEFAULT_DIT
+    text_encoder: str = ""
+    mmproj: str = ""
     width: str = "1024"
     height: str = "1024"
     resolution: str = "1024"
@@ -51,6 +53,7 @@ priv fn desk_restore(j: Job) -> DeskForm {
     for adapter in j.adapters { adapters.push(DeskAdapter { path: adapter.path.clone(), scale: "${adapter.scale}" }) }
     DeskForm {
         negative: j.negative.clone(), turbo: j.turbo, model: j.model.clone(), transformer: j.transformer.clone()
+        text_encoder: j.text_encoder.clone(), mmproj: j.mmproj.clone()
         adapters, prompt_batch: !j.more_prompts.is_empty()
         width: "${j.width}", height: "${j.height}", resolution: "${j.resolution}"
         steps: if j.turbo || !j.sigmas.is_empty() { "40" } else { "${j.steps}" }
@@ -79,7 +82,7 @@ priv fn desk_quant(ix: u64) -> str {
 }
 
 priv fn desk_checkpoint(turbo: bool, ix: u64) -> str {
-    let root = if turbo { "weights/Qwen-Image-2.1-Turbo" } else { "weights/Qwen-Image-2.1" }
+    let root = variant_root(turbo)
     if ix == 12 { return "$root/transformer" }
     let file = if turbo { "qwen-image-2.1-turbo" } else { "qwen-image-2.1" }
     "$root-GGUF/$file-${desk_quant(ix)}.gguf"
@@ -188,6 +191,7 @@ priv fn desk_job(f: DeskForm, prompt: str, stamp: i64) -> Job fails { Fault } {
     Job {
         prompt: desk_caption(caption, f.rgba), more_prompts, adapters
         negative: f.negative.clone(), turbo: f.turbo, model: f.model.trim(), transformer: f.transformer.trim()
+        text_encoder: f.text_encoder.trim(), mmproj: f.mmproj.trim()
         width: desk_number(f.width, "Width")?, height: desk_number(f.height, "Height")?, resolution: desk_number(f.resolution, "Resolution")?
         steps, seed: desk_number(f.seed, "Seed")?, count: desk_number(f.count, "Count")?, cfg, sigmas: move sigmas, cache: f.cache
         output: if output.is_empty() { "outputs/vellum-$stamp.png" } else { move output }

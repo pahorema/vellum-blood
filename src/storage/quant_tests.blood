@@ -40,6 +40,21 @@ test "quant mixed blocks agree with GGML" {
     quant_reference(14, 210, 208, 15726.0, 3403813.0, 39440946.375)?
 }
 
+test "IQ4_XS distinguishes both nibbles and signed six-bit scales" {
+    let src: [u8; 136] = [0xf0; 136]
+    src[0] = 0
+    src[1] = 0x38
+    src[2] = 0xe4
+    src[4] = 0x21
+    src[5] = 0xf3
+    src[24] = 0x87
+    let out: [f32; 256] = [0.0; 256]
+    unpack(23, src, mut out)?
+    assert out[0] == 1968.5 && out[16] == -1751.5
+    assert out[32] == 70.0 && out[48] == -7.0
+    assert out[64] == -190.5 && out[127] == 1751.5
+}
+
 test "quant IEEE values including subnormals and signed zero" {
     let out: [f32; 3] = [0.0; 3]
     unpack(1, b"\x01\x00\x00\x80\x00\x7c", mut out)?

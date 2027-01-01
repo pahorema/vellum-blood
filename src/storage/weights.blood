@@ -37,7 +37,7 @@ priv fn weights_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Fault
 }
 
 /// Open a Diffusers component directory, an explicit Safetensors file or
-/// shard index, or one Unsloth GGUF. The files must remain immutable until close.
+/// shard index, or one GGUF. The files must remain immutable until close.
 pub fn Weights.open(path: str) -> Weights needs { std.sys.Fs } fails { Fault } {
     let maps = Vec.new_linear<std.ReadMap>()
     errdefer weights_release(move maps)
@@ -47,6 +47,7 @@ pub fn Weights.open(path: str) -> Weights needs { std.sys.Fs } fails { Fault } {
         maps.push_linear(weights_map(path)?)
         let data = maps.view_linear()[0].view_of()
         weights_gguf(data, data.len(), mut tensors)?
+        files.push(path.clone())
     } else {
         let source = weights_source(path)?
         let total: u64 = 0
@@ -86,6 +87,7 @@ priv fn weights_gguf(data: [u8], size: u64, mut tensors: Map<str, WeightTensor>)
     let info = gguf.inspect(data, size)
     if !info.is_ok() { fail .Model("Invalid GGUF: ${info.status} after ${info.tensors_checked} tensors") }
     if info.tensor_count == 0 { fail .Model("GGUF contains no tensors") }
+    let encoder = gguf_encoder(data, info)?
     let it = gguf.TensorIter.new(info)
     let prefix = "model.diffusion_model."
     let fused = "gate_up.weight"
@@ -94,8 +96,13 @@ priv fn weights_gguf(data: [u8], size: u64, mut tensors: Map<str, WeightTensor>)
         let .Some(desc) = it.next(data) else { fail .Model("Invalid GGUF descriptor") }
         let .Some(raw) = desc.name.slice(data) else { fail .Model("Truncated GGUF tensor name") }
         let skip = if raw.starts_with(prefix) { prefix.len() } else { 0 }
-        let name = std.text.from_utf8_slice(raw[skip..]) catch {
+        let key = std.text.from_utf8_slice(raw[skip..]) catch {
             std.Malformed {} => fail .Model("Invalid UTF-8 in GGUF tensor name")
+        }
+        let name = match encoder {
+            .Text => gguf_text_name(move key)
+            .Vision => gguf_vision_name(move key)
+            .Other => move key
         }
         let rank = desc.n_dims.to_u64()
         let shape = Vec.with_capacity<u64>(rank)

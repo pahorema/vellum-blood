@@ -1,0 +1,89 @@
+namespace studio
+
+// llama.cpp separates the decoder and the vision tower. Normalize just the
+// descriptors: embedding gathers, prefetch and GEMM still read mapped blocks.
+@derive(Copy)
+priv enum GgufEncoder { Other, Text, Vision }
+
+priv fn gguf_encoder(data: [u8], info: gguf.Info) -> GgufEncoder fails { Fault } {
+    let .Some(arch) = info.arch else { return .Other }
+    let .Some(name) = arch.slice(data) else { fail .Model("Invalid GGUF architecture") }
+    if name.eq("qwen3vl") {
+        if gguf.get_u32(data, "qwen3vl.block_count") != .Some(36) ||
+            gguf.get_u32(data, "qwen3vl.embedding_length") != .Some(4096) ||
+            gguf.get_u32(data, "qwen3vl.feed_forward_length") != .Some(12288) ||
+            gguf.get_u32(data, "qwen3vl.attention.head_count") != .Some(32) ||
+            gguf.get_u32(data, "qwen3vl.attention.head_count_kv") != .Some(8) ||
+            gguf.get_f32(data, "qwen3vl.rope.freq_base") != .Some(5000000.0) {
+            fail .Model("Expected a Qwen3-VL 8B GGUF with 36 layers and 32/8 attention heads")
+        }
+        return .Text
+    }
+    if name.eq("clip") && gguf.get_str(data, "clip.projector_type") == .Some("qwen3vl_merger") {
+        if gguf.get_u32(data, "clip.vision.projection_dim") != .Some(4096) ||
+            gguf.get_u32(data, "clip.vision.block_count") != .Some(27) ||
+            gguf.get_u32(data, "clip.vision.attention.head_count") != .Some(16) ||
+            gguf.get_u32(data, "clip.vision.patch_size") != .Some(16) {
+            fail .Model("Expected a Qwen3-VL 8B mmproj with 27 vision blocks and 16×16 patches")
+        }
+        return .Vision
+    }
+    .Other
+}
+
+priv fn gguf_text_name(move name: str) -> str {
+    if name == "token_embd.weight" { return "model.language_model.embed_tokens.weight" }
+    if name == "output_norm.weight" { return "model.language_model.norm.weight" }
+    if name == "output.weight" { return "lm_head.weight" }
+    let parts = name.split(".")
+    if parts.len() != 4 || parts[0] != "blk" { return move name }
+    let key = match parts[2] {
+        "attn_norm" => "input_layernorm"
+        "attn_q" => "self_attn.q_proj"
+        "attn_k" => "self_attn.k_proj"
+        "attn_v" => "self_attn.v_proj"
+        "attn_q_norm" => "self_attn.q_norm"
+        "attn_k_norm" => "self_attn.k_norm"
+        "attn_output" => "self_attn.o_proj"
+        "ffn_norm" => "post_attention_layernorm"
+        "ffn_gate" => "mlp.gate_proj"
+        "ffn_up" => "mlp.up_proj"
+        "ffn_down" => "mlp.down_proj"
+        _ => return move name
+    }
+    "model.language_model.layers.${parts[1]}.$key.${parts[3]}"
+}
+
+priv fn gguf_vision_name(move name: str) -> str {
+    if name == "v.patch_embd.weight.1" { return "model.visual.patch_embed.temporal.weight" }
+    let parts = name.split(".")
+    if parts.len() == 3 {
+        let key = match parts[1] {
+            "position_embd" if parts[0] == "v" => "pos_embed"
+            "patch_embd" if parts[0] == "v" => "patch_embed.proj"
+            "post_ln" if parts[0] == "v" => "merger.norm"
+            "0" if parts[0] == "mm" => "merger.linear_fc1"
+            "2" if parts[0] == "mm" => "merger.linear_fc2"
+            _ => return move name
+        }
+        return "model.visual.$key.${parts[2]}"
+    }
+    if parts.len() != 5 || parts[0] != "v" { return move name }
+    if parts[1] == "deepstack" {
+        // GGUF uses the absolute vision block, Transformers the merger index.
+        let index = match parts[2] { "8" => "0", "16" => "1", "24" => "2", _ => return move name }
+        let key = match parts[3] { "norm" => "norm", "fc1" => "linear_fc1", "fc2" => "linear_fc2", _ => return move name }
+        return "model.visual.deepstack_merger_list.$index.$key.${parts[4]}"
+    }
+    if parts[1] != "blk" { return move name }
+    let key = match parts[3] {
+        "ln1" => "norm1"
+        "ln2" => "norm2"
+        "attn_qkv" => "attn.qkv"
+        "attn_out" => "attn.proj"
+        "ffn_up" => "mlp.linear_fc1"
+        "ffn_down" => "mlp.linear_fc2"
+        _ => return move name
+    }
+    "model.visual.blocks.${parts[2]}.$key.${parts[4]}"
+}

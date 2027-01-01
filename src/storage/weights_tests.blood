@@ -87,6 +87,54 @@ priv fn weights_test_desc(mut b: std.bytes.Bytes, name: str, dims: [u64], offset
     b.push_u64_le(offset)
 }
 
+priv fn weights_test_text(heads: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(2)
+    b.push_u64_le(7)
+    b.push_u64_le(20)
+    b.push_str("general.architecture")
+    b.push_u32_le(8)
+    b.push_u64_le(7)
+    b.push_str("qwen3vl")
+    let base: f32 = 5000000.0
+    let metadata: [(str, u32); 6] = [
+        ("qwen3vl.block_count", 36), ("qwen3vl.embedding_length", 4096), ("qwen3vl.feed_forward_length", 12288),
+        ("qwen3vl.attention.head_count", heads), ("qwen3vl.attention.head_count_kv", 8),
+        ("qwen3vl.rope.freq_base", base.to_bits())
+    ]
+    for item in metadata {
+        b.push_u64_le(item.0.len())
+        b.push_str(item.0)
+        b.push_u32_le(if item.0.ends_with("freq_base") { 6 } else { 4 })
+        b.push_u32_le(item.1)
+    }
+    weights_test_desc(mut b, "token_embd.weight", [4096, 2], 0)
+    weights_test_desc(mut b, "blk.35.attn_k.weight", [4096, 1], 8704)
+    while b.len() % 32 != 0 { b.push_byte(0) }
+    for i in 0..384 {
+        b.push_u16_le(0x3800)
+        for _ in 0..32 { b.push_byte((i / 128 + 1).to_u8()) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Qwen3-VL GGUF gathers selected quantized vocabulary rows and leaves image slots empty" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("text.gguf", weights_test_text(32))?
+        let w = Weights.open("text.gguf")?
+        defer Weights.close(move w)
+        let hidden = vl_embed_words(w, [1, VL_IMAGE_PAD, 0, 1])?
+        assert hidden[0] == 1.0 && hidden[4095] == 1.0
+        assert hidden[4096] == 0.0 && hidden[8192] == 0.5 && hidden[16383] == 1.0
+        assert (try vl_embed_words(w, [2])).is_err()
+        let key = "model.language_model.layers.35.self_attn.k_proj.weight"
+        assert w.shape(key)? == [1, 4096] && w.load(key)?[4095] == 1.5
+        assert (try Weights.inspect_gguf(weights_test_text(16), 0)).is_err()
+    }
+}
+
 priv fn weights_test_gguf(rows: u64, offset: u64) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_str("GGUF")

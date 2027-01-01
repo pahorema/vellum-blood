@@ -2,9 +2,10 @@ namespace studio
 
 // PIL's integer paste over white, then mean=std=0.5. The VAE must retain
 // the original alpha, so only produce the projected RGB input here.
-priv fn vl_patches(img: Pixels, grid: VlGrid) -> Vec<f32> {
+priv fn vl_patches(img: Pixels, grid: VlGrid, repeat_frame: bool) -> Vec<f32> {
     let n = 4 * grid.width * grid.height
-    let patches = Vec.with_capacity<f32>(n * 1536)
+    let width: u64 = if repeat_frame { 1536 } else { 768 }
+    let patches = Vec.with_capacity<f32>(n * width)
     let rgba = img.rgba.view_of()
     for p in 0..n {
         let (x, y) = vl_patch_xy(grid, p)
@@ -22,7 +23,7 @@ priv fn vl_patches(img: Pixels, grid: VlGrid) -> Vec<f32> {
                 }
             }
             // Single frames repeat once along the temporal Conv3d axis, C,T,Y,X.
-            patches.items.copy_within(start + 256, start, 256)
+            if repeat_frame { patches.items.copy_within(start + 256, start, 256) }
         }
     }
     patches

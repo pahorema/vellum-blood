@@ -122,8 +122,12 @@ priv fn desk_model_panel(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
         }
         desk_weight_button(mut v, s, 12, width)
     }
-    desk_path_input(mut v, "path", "Transformer file or folder", "Use the shared folder's transformer/", .Checkpoint, f.transformer, .Checkpoint)
+    desk_path_input(mut v, "path", "Transformer file or folder", "Selected variant’s transformer/", .Checkpoint, f.transformer, .Checkpoint)
     desk_rule(mut v, "rule")
+    desk_path_input(mut v, "shared", "Shared folder · processor, text encoder and VAE", SHARED_MODEL, .Model, f.model, .Model)
+    desk_path_input(mut v, "encoder", "Qwen3-VL 8B text encoder · GGUF or Safetensors", "Use shared text_encoder/", .TextEncoder, f.text_encoder, .TextEncoder)
+    desk_path_input(mut v, "mmproj", "Vision encoder · mmproj GGUF for references", "Use built-in or shared vision weights", .Mmproj, f.mmproj, .Mmproj)
+    desk_rule(mut v, "rule2")
     v.col("adapters", ui.Box { gap: 10.0 }) { mut v =>
         v.row("heading", ui.Box { align: .Center, h: desk_fixed(32.0) }) { mut v =>
             desk_title(mut v, "LoRA")
@@ -143,8 +147,6 @@ priv fn desk_model_panel(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {
         }
         if f.adapters.is_empty() { desk_copy(mut v, "help", "Layer local adapters over the model without changing its files.", DESK_SOFT) }
     }
-    desk_rule(mut v, "rule2")
-    desk_path_input(mut v, "shared", "Shared folder with the text encoder and VAE", "weights/…", .Model, f.model, .Model)
 }
 
 priv fn desk_tuning_panel(mut v: ui.View<DeskMsg>, s: DeskState, width: f32) {

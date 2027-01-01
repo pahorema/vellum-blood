@@ -70,9 +70,9 @@ test "tokenizer reproduces multilingual typography, whitespace, contractions and
 }
 
 @tag("models")
-test "tokenizer reproduces Turbo identity and reference templates through image ten" {
+test "tokenizer reproduces shared identity and reference templates through image ten" {
     provide { std.sys.Host } {
-        let m = token_load("weights/Qwen-Image-2.1-Turbo/processor/tokenizer.json")?
+        let m = token_load("$SHARED_MODEL/processor/tokenizer.json")?
         token_expect(m, "Keep her identity, replace the coat.", [3], [
             198, 27, 1805, 16, 29, 151652, 151655, 151655, 151655, 151653,
             19434, 1059, 9569, 11, 8290, 279, 22875, 13,

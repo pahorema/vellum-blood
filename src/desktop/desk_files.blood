@@ -115,6 +115,12 @@ priv fn desk_pick(mut s: DeskState, purpose: DeskPick) needs { std.sys.Fs, std.s
     s.browser.purpose = purpose
     desk_places(mut s.browser)
     let path = match purpose {
+        .TextEncoder | .Mmproj => {
+            let folder = "${s.form.model}/text_encoder"
+            if std.sys.Fs.exists(folder) ?? false { move folder }
+            else if std.sys.Fs.exists(s.form.model) ?? false { s.form.model.clone() }
+            else { "." }
+        }
         .Model | .Checkpoint | .Adapter => if std.sys.Fs.exists("weights") ?? false { "weights" } else { "." }
         .Folder => if std.sys.Fs.exists("outputs") ?? false { "outputs" } else { "." }
         _ => s.browser.dir.clone()
@@ -127,6 +133,8 @@ priv fn desk_choose(mut s: DeskState, path: str) needs { std.sys.Fs, ui.WindowHo
         .Reference => desk_add(mut s, path)?
         .Mask => desk_mask(mut s, path)?
         .Model => s.form.model = path.clone()
+        .TextEncoder => s.form.text_encoder = path.clone()
+        .Mmproj => s.form.mmproj = path.clone()
         .Adapter => {
             if !path.ends_with(".safetensors") { fail .Invalid("Choose a LoRA .safetensors file.") }
             s.form.adapters.push(DeskAdapter { path: path.clone() })
@@ -166,6 +174,8 @@ priv fn desk_readable(purpose: DeskPick, name: str) -> bool {
     let kinds: Vec<str> = match purpose {
         .Reference | .Mask => [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".tga", ".qoi", ".ppm"]
         .Checkpoint => [".gguf", ".safetensors"]
+        .TextEncoder => [".gguf", ".safetensors", ".safetensors.index.json"]
+        .Mmproj => [".gguf"]
         .Model | .Folder => []
         _ => [".safetensors"]
     }
@@ -184,6 +194,8 @@ priv fn desk_browser_title(purpose: DeskPick) -> str {
         .Reference => "Add a reference image"
         .Mask => "Import a mask"
         .Model => "Choose the shared components folder"
+        .TextEncoder => "Choose a Qwen3-VL text encoder"
+        .Mmproj => "Choose a Qwen3-VL mmproj GGUF"
         .Adapter => "Add a LoRA"
         .Checkpoint => "Choose a GGUF file or transformer folder"
         .Embeddings => "Load prompt embeddings"

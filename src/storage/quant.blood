@@ -1,9 +1,9 @@
 namespace studio
 
-// Unsloth's filename is a quantization recipe, not a tensor type. Even the
+// A GGUF filename describes a quantization recipe, not a tensor type. Even the
 // F16 releases contain BF16 tensors. Use each descriptor's GGML block layout.
 priv fn quant_layout(kind: u64) -> gguf.BlockLayout fails { Fault } {
-    if kind is 0 | 1 | 8 | 10 | 11 | 12 | 13 | 14 | 30 {
+    if kind is 0 | 1 | 8 | 10 | 11 | 12 | 13 | 14 | 23 | 30 {
         if gguf.block_layout(kind.to_u32()) is .Some(layout) { return layout }
     }
     fail .Model("Unsupported GGML tensor type $kind")
@@ -89,6 +89,23 @@ priv fn quant_q6(src: [u8], mut dst: [f32]) {
     }
 }
 
+// IQ4_XS stores eight signed 6-bit group scales followed by pairs of
+// nonlinear 4-bit values, one nibble for each half of a 32-element group.
+priv fn quant_iq4_xs(src: [u8], mut dst: [f32]) {
+    let levels: [f32; 16] = [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0]
+    let d = quant_half(src, 0)
+    for g in 0..8 {
+        let lo = (src[4 + g / 2] >> (g % 2 * 4).to_u8()) & 15
+        let hi = (src[2 + g / 4] >> (g % 4 * 2).to_u8()) & 3
+        let scale = d * ((lo | (hi << 4)).to_f32() - 32.0)
+        for i in 0..16 {
+            let pair = src[8 + g * 16 + i]
+            dst[g * 32 + i] = scale * levels[(pair & 15).to_u64()]
+            dst[g * 32 + 16 + i] = scale * levels[(pair >> 4).to_u64()]
+        }
+    }
+}
+
 /// Expand complete blocks, with no implicit row padding.
 pub fn unpack(kind: u64, src: [u8], mut dst: [f32]) fails { Fault } {
     let layout = quant_layout(kind)?
@@ -112,7 +129,8 @@ pub fn unpack(kind: u64, src: [u8], mut dst: [f32]) fails { Fault } {
                 10 => quant_q2(data, mut out)
                 11 => quant_q3(data, mut out)
                 12 | 13 => quant_q45(data, mut out, kind == 13)
-                _ => quant_q6(data, mut out)
+                14 => quant_q6(data, mut out)
+                _ => quant_iq4_xs(data, mut out)
             }
         }
     }

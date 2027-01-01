@@ -123,7 +123,7 @@ priv fn desk_browser(mut v: ui.View<DeskMsg>, b: DeskBrowser, width: f32) {
             desk_sub(mut v, "${start + 1}–${std.num.min(total, start + 64)} of $total")
             if start + 64 < total { desk_icon_button(mut v, "next", "Next", .Right, .Soft, .Page(b.page + 1), .Above) }
         }
-        if b.purpose is .Model | .Checkpoint | .Folder { desk_button(mut v, "folder", "Use this folder", .Hug, 36.0, .Paper, .UseFolder) }
+        if b.purpose is .Model | .Checkpoint | .TextEncoder | .Folder { desk_button(mut v, "folder", "Use this folder", .Hug, 36.0, .Paper, .UseFolder) }
     }
 }
 

@@ -9,7 +9,7 @@ priv enum DeskView { Welcome, Reference, Output, Pending, Library }
 priv enum DeskPanel { None, Canvas, Model, Tuning, Output, Helpers }
 
 @derive(Copy, Eq)
-priv enum DeskPick { Reference, Mask, Model, Checkpoint, Embeddings, NegativeEmbeddings, Latents, Folder, Adapter }
+priv enum DeskPick { Reference, Mask, Model, Checkpoint, TextEncoder, Mmproj, Embeddings, NegativeEmbeddings, Latents, Folder, Adapter }
 
 @derive(Copy, Eq)
 priv enum DeskModal { None, Files, Detail, Exit, Overwrite }
@@ -188,6 +188,8 @@ priv fn desk_set(mut s: DeskState, field: DeskField, move value: str) {
         .Negative => s.form.negative = move value
         .Checkpoint => s.form.transformer = move value
         .Model => s.form.model = move value
+        .TextEncoder => s.form.text_encoder = move value
+        .Mmproj => s.form.mmproj = move value
         .Output => s.form.output = move value
         .Steps => s.form.steps = move value
         .Seed => {

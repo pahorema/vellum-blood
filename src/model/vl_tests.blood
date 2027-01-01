@@ -56,7 +56,13 @@ test "vl patches composite over white then duplicate frames inside each channel"
     img.rgba[3] = 128
     img.rgba[(16 * 64 + 1) * 4 + 3] = 255
     img.rgba[32 * 4 + 3] = 255
-    let x = vl_patches(img, VlGrid { width: 2, height: 1 })
+    let grid = VlGrid { width: 2, height: 1 }
+    let x = vl_patches(img, grid, true)
+    let single = vl_patches(img, grid, false)
+    assert single.len() == 8 * 768
+    for i in 0..24 {
+        assert single[i * 256..(i + 1) * 256].eq(x[i * 512..i * 512 + 256])
+    }
     assert x.len() == 8 * 1536
     assert std.f32.abs(x[0] - 0.46666667) < 0.000001
     assert x[256] == x[0] && x[512] == 1.0 && x[768] == 1.0

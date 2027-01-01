@@ -30,13 +30,12 @@ test "Vulkan unpack agrees with host for every mixed quant block" {
         provide { Vk, std.sys.Host } {
             let gpu = Gpu.open()?
             defer Gpu.close(move gpu)
-            let formats: [u64; 9] = [0, 1, 8, 10, 11, 12, 13, 14, 30]
-            let sizes: [u64; 9] = [1024, 512, 272, 84, 110, 144, 176, 210, 512]
+            let formats: [u64; 10] = [0, 1, 8, 10, 11, 12, 13, 14, 23, 30]
             let x = tensor_series(256 * 3, 5)
-            for f in 0..9 {
-                let kind = formats[f]
+            for kind in formats {
+                let layout = quant_layout(kind)?
                 let raw: Vec<u8> = []
-                for i in 0..sizes[f] * 16 {
+                for i in 0..256 * 16 / layout.elements * layout.bytes {
                     let v = if i % 2 == 0 { (i * 75 + i / 5 + 13) % 256 } else { 51 + i % 9 }
                     raw.push(v.to_u8())
                 }

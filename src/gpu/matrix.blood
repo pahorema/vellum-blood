@@ -158,6 +158,16 @@ priv fn weight_expression(kind: u64) -> str {
     int q=int((low&15u)|((high&3u)<<4))-32;
     return halfAt(p+208u)*float(q*signed8(p+192u+j/16u));
 """
+        23 => """
+    const int levels[16]=int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
+    uint p=i/256u*136u,j=i%256u,g=j/32u;
+    uint low=(oct(p+4u+g/2u)>>(4u*(g&1u)))&15u;
+    uint high=(word(p+2u)>>(2u*g))&3u;
+    int scale=int(low|(high<<4))-32;
+    uint pairBits=oct(p+8u+g*16u+j%16u);
+    uint code=(pairBits>>(4u*((j>>4)&1u)))&15u;
+    return halfAt(p)*float(scale*levels[code]);
+"""
         30 => "return uintBitsToFloat(word(i*2u)<<16);\n"
         _ => "return explicit_w[i];\n"
     }

@@ -8,6 +8,13 @@ pub enum Fault {
     Stopped
 }
 
+priv const SHARED_MODEL: str = "weights/shared"
+priv const DEFAULT_DIT: str = "weights/Qwen-Image-2.1-Turbo-GGUF/qwen-image-2.1-turbo-Q4_K_M.gguf"
+
+priv fn variant_root(turbo: bool) -> str {
+    if turbo { "weights/Qwen-Image-2.1-Turbo" } else { "weights/Qwen-Image-2.1" }
+}
+
 @derive(std.Json)
 pub struct Job {
     prompt: str = ""
@@ -15,8 +22,10 @@ pub struct Job {
     adapters: Vec<AdapterSpec> = []
     negative: str = ""
     turbo: bool = true
-    model: str = "weights/Qwen-Image-2.1-Turbo"
-    transformer: str = "weights/Qwen-Image-2.1-Turbo-GGUF/qwen-image-2.1-turbo-Q4_K_M.gguf"
+    model: str = SHARED_MODEL
+    transformer: str = DEFAULT_DIT
+    text_encoder: str = ""
+    mmproj: str = ""
     references: Vec<str> = []
     width: u64 = 1024
     height: u64 = 1024

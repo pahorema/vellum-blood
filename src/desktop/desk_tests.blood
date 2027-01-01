@@ -34,6 +34,22 @@ test "restoring Turbo does not transfer its eight-step schedule to Standard" {
     assert custom.steps == "27"
 }
 
+test "changing variant and reusing a render keep the selected text and vision encoders" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.WindowHost } {
+        let state = DeskState { executable: "" }
+        state.browser.purpose = .TextEncoder
+        desk_choose(mut state, "weights/shared/text_encoder/q4.gguf")?
+        state.browser.purpose = .Mmproj
+        desk_choose(mut state, "/models/mmproj-Q8_0.gguf")?
+        desk_variant(mut state.form, false)
+        let job = desk_job(state.form, "A portrait", 1)?
+        let restored = desk_restore(std.json.decode<Job>(std.json.encode(job))?)
+        assert restored.text_encoder == "weights/shared/text_encoder/q4.gguf"
+        assert restored.mmproj == "/models/mmproj-Q8_0.gguf"
+        assert restored.model == "weights/shared" && restored.transformer == desk_checkpoint(false, 5)
+    }
+}
+
 test "desk progress counts completed steps across a multi-image batch" {
     assert desk_fraction("Image 1/2 · step 1/8", 0.0) == 0.0
     assert desk_fraction("Image 2/2 · step 3/8 · guidance", 0.0) == 0.625
@@ -242,6 +258,10 @@ test "desk panels edit settings beside a live prompt" {
             desk_test_input(mut scene, mut state, .Focus(variant.child("turbo")))?
             desk_test_input(mut scene, mut state, .Key { key: .Enter })?
             assert state.form.turbo && state.form.transformer.ends_with("qwen-image-2.1-turbo-Q4_K_M.gguf")
+            let encoder = place.child("model").child("body").child("encoder").child("entry")
+            desk_press(mut scene, mut state, encoder.child("path"))?
+            desk_test_input(mut scene, mut state, .Commit { text: "/models/te.gguf" })?
+            assert state.form.text_encoder == "/models/te.gguf"
             desk_press(mut scene, mut state, desk_prompt_id())?
             desk_test_input(mut scene, mut state, .Commit { text: "Dusk" })?
             assert state.prompt.doc.text() == "Dusk" && state.panel == .Model

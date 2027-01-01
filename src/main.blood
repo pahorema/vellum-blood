@@ -21,7 +21,7 @@ priv fn cli(args: [str]) -> u8
         match args[0] {
             "--template" => say_line(std.json.encode_pretty(Job {}))?
             "--bench" => performance()?
-            "--help" | "-h" => say_line("Vellum · local image studio\n  vellum                    open desktop\n  vellum --template         print default render JSON\n  vellum --render FILE      render a request in the foreground\n  vellum --bench            measure native GPU kernels\n  vellum --bench-dit PATH   measure one 2K block with a local transformer\n  vellum --inspect PATH     inspect a DiT file or directory")?
+            "--help" | "-h" => say_line("Vellum · local image studio\n  vellum                    open desktop\n  vellum --template         print default render JSON\n  vellum --render FILE      render a request in the foreground\n  vellum --bench            measure native GPU kernels\n  vellum --bench-dit PATH   measure one 2K block with a local transformer\n  vellum --inspect PATH     inspect a transformer, text encoder or mmproj")?
             _ => fail .Invalid("Unknown option. Run vellum --help")
         }
         return 0
@@ -57,6 +57,17 @@ priv fn cli(args: [str]) -> u8
                 }
                 let weights = Weights.open(args[1])?
                 defer Weights.close(move weights)
+                if weights.has("model.language_model.embed_tokens.weight") {
+                    vl_check_text(weights)?
+                    let name = "model.language_model.embed_tokens.weight"
+                    say_line("Qwen3-VL 8B · $VL_LAYERS text blocks · ${weights.shape(name)?} vocabulary · GGML type ${weights.kind(name)?}")?
+                    return 0
+                }
+                if weights.has("model.visual.pos_embed.weight") {
+                    vl_check_vision(weights)?
+                    say_line("Qwen3-VL 8B · 27 vision blocks · DeepStack layers 8, 16, 24")?
+                    return 0
+                }
                 let layers: u64 = 0
                 let sizes = Map.new<u64, u64>()
                 for i in 0..32 {

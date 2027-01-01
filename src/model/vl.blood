@@ -4,6 +4,13 @@ namespace studio
 priv const VL_WIDTH: u64 = 4096
 priv const VL_LAYERS: u64 = 36
 
+priv fn vl_check_text(w: Weights) fails { Fault } {
+    if !w.has("model.language_model.embed_tokens.weight") ||
+        !w.has("model.language_model.layers.35.self_attn.q_proj.weight") {
+        fail .Model("Expected a Qwen3-VL 8B text encoder, not a transformer or mmproj")
+    }
+}
+
 priv fn vl_vector(w: Weights, name: str, width: u64) -> Vec<f32> fails { Fault } {
     let v = w.load(name)?
     if v.len() != width { fail .Model("$name: expected $width values") }
@@ -109,7 +116,7 @@ priv fn vl_gather(move hidden: Vec<f32>, tokens: Tokens) -> Context {
     Context { hidden, image_mask }
 }
 
-pub fn encode_prompt(mut gpu: Gpu, w: Weights, tokenizer_path: str, prompt: str, images: [Pixels]) -> Context
+pub fn encode_prompt(mut gpu: Gpu, w: Weights, vision: Weights, tokenizer_path: str, prompt: str, images: [Pixels]) -> Context
     needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     let grids = Vec.with_capacity<VlGrid>(images.len())
     let slots = Vec.with_capacity<u64>(images.len())
@@ -123,10 +130,11 @@ pub fn encode_prompt(mut gpu: Gpu, w: Weights, tokenizer_path: str, prompt: str,
     let hidden = vl_embed_words(w, tokens.ids)?
     let stacks = Vec.with_capacity<VlStack>(images.len())
     if !images.is_empty() {
-        let table = vl_vector(w, "model.visual.pos_embed.weight", 2304 * VL_VISION_WIDTH)?
+        vl_check_vision(vision)?
+        let table = vl_vector(vision, "model.visual.pos_embed.weight", 2304 * VL_VISION_WIDTH)?
         for i in 0..images.len() {
             let start = layout.starts[i]
-            let features = vl_vision(mut gpu, w, images[i], grids[i], i, table)?
+            let features = vl_vision(mut gpu, vision, images[i], grids[i], i, table)?
             hidden.items.copy_from_slice(start * VL_WIDTH, features.merged, 0, features.merged.len())
             stacks.push(VlStack { start, levels: move features.levels })
         }

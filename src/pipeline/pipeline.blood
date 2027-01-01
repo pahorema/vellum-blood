@@ -6,9 +6,20 @@ priv fn prompt_context(mut gpu: Gpu, job: Job, images: [Pixels], negative: bool,
     needs { Vk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     let source = if negative { job.negative_embeddings } else { job.embeddings }
     if !source.is_empty() { return read_context(source, images)? }
-    let w = Weights.open("${job.model}/text_encoder")?
+    let shared = "${job.model}/text_encoder"
+    let w = Weights.open(if job.text_encoder.is_empty() { shared } else { job.text_encoder })?
     defer release_encoder(move w)
-    encode_prompt(mut gpu, w, "${job.model}/processor/tokenizer.json", prompt, images)?
+    vl_check_text(w)?
+    let tokenizer = "${job.model}/processor/tokenizer.json"
+    if !images.is_empty() && (!job.mmproj.is_empty() || !w.has("model.visual.pos_embed.weight")) {
+        let vision = Weights.open(if job.mmproj.is_empty() { shared } else { job.mmproj }) catch {
+            Fault.Model(reason) => fail .Model("Reference images need a Qwen3-VL mmproj GGUF or shared vision weights: $reason")
+            _ => ?
+        }
+        defer release_encoder(move vision)
+        return encode_prompt(mut gpu, w, vision, tokenizer, prompt, images)?
+    }
+    encode_prompt(mut gpu, w, w, tokenizer, prompt, images)?
 }
 
 priv fn encode_images(mut gpu: Gpu, model: str, images: [Pixels]) -> Vec<Latent>
@@ -59,7 +70,7 @@ priv fn render(mut gpu: Gpu, job: Job, dir: str) -> str
     needs { Vk, Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     validate(job)?
     let start = std.perf.now_ns()
-    let model_path = if job.transformer.is_empty() { "${job.model}/transformer" } else { job.transformer.clone() }
+    let model_path = if job.transformer.is_empty() { "${variant_root(job.turbo)}/transformer" } else { job.transformer.clone() }
     // Validate the selected denoiser before spending time in the image and
     // language towers. Mappings are demand-paged, not private copies.
     let w = Weights.open(model_path)?

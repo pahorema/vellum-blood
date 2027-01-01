@@ -95,11 +95,33 @@ priv fn vl_merge(mut gpu: Gpu, w: Weights, name: str, x: [f32], mut norm: [f32],
     vl_affine(mut gpu, w, "${name}.linear_fc2", mid, VL_MERGED, VL_WIDTH)?
 }
 
+priv fn vl_check_vision(w: Weights) fails { Fault } {
+    if !w.has("model.visual.pos_embed.weight") || !w.has("model.visual.blocks.26.attn.qkv.weight") ||
+        !w.has("model.visual.deepstack_merger_list.2.linear_fc2.weight") {
+        fail .Model("Expected Qwen3-VL 8B vision weights with DeepStack; select the matching mmproj GGUF")
+    }
+}
+
+priv fn vl_patch_projection(mut gpu: Gpu, w: Weights, pixels: Pixels, grid: VlGrid) -> Vec<f32>
+    needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
+    let name = "model.visual.patch_embed.proj"
+    let temporal = "model.visual.patch_embed.temporal"
+    if !w.has("${temporal}.weight") {
+        return vl_affine(mut gpu, w, name, vl_patches(pixels, grid, true), 1536, VL_VISION_WIDTH)?
+    }
+    // llama.cpp splits Conv3d at t=0 and t=1. Both see the same RGB frame.
+    // Reuse a single patch matrix, sum the two projections and add bias once.
+    let patches = vl_patches(pixels, grid, false)
+    let x = vl_project(mut gpu, w, name, patches, 768, VL_VISION_WIDTH)?
+    let second = vl_project(mut gpu, w, temporal, patches, 768, VL_VISION_WIDTH)?
+    vl_add(mut x, second)
+    add_bias(mut x, vl_vector(w, "${name}.bias", VL_VISION_WIDTH)?)
+    x
+}
+
 priv fn vl_vision(mut gpu: Gpu, w: Weights, pixels: Pixels, grid: VlGrid, index: u64, table: [f32]) -> VlFeatures
     needs { Vk, std.Unsafe, std.sys.Fs } fails { Fault } {
-    // Strides equal the kernel extents on all three axes: project flattened
-    // [3,2,16,16] patches directly, without a separate im2col buffer.
-    let x = vl_affine(mut gpu, w, "model.visual.patch_embed.proj", vl_patches(pixels, grid), 1536, VL_VISION_WIDTH)?
+    let x = vl_patch_projection(mut gpu, w, pixels, grid)?
     vl_add_positions(mut x, grid, table, VL_VISION_WIDTH)
     let rope = vl_visual_rope(grid)
     let norm = Vec.filled<f32>(x.len(), 0.0)
