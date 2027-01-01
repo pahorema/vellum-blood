@@ -5,12 +5,15 @@ test "vae preserves straight alpha and clips decoded pixels with ties to even" {
     let x = vae_image_values(input)
     assert x[0] > 0.5
     assert x[3] == -1.0
-    assert vae_pixels(x)? == input
+    let rgba = Vec.filled<u8>(8, 0)
+    vae_store_pixels(mut rgba, x)?
+    assert rgba == input
     let outside: Vec<f32> = [-1.25, 0.0, 1.5, 0.5]
-    let clipped: Vec<u8> = [0, 128, 255, 191]
-    assert vae_pixels(outside)? == clipped
+    let clipped: Vec<u8> = [193, 47, 201, 0, 0, 128, 255, 191]
+    vae_store_pixels(mut rgba.slice_mut(4, 8), outside)?
+    assert rgba == clipped
     let bad: Vec<f32> = [std.f32.NAN]
-    assert (try vae_pixels(bad)).is_err()
+    assert (try vae_store_pixels(mut rgba, bad)).is_err()
 }
 
 test "vae standardizes biased posterior means at every spatial position" {

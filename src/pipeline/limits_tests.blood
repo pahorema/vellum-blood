@@ -1,0 +1,34 @@
+namespace studio
+
+test "recommended canvases preserve the selected 2K grid through packing and sampling" {
+    let shapes: [(u64, u64); 7] = [(2048, 2048), (2400, 1792), (1792, 2400), (2528, 1696), (1696, 2528), (2752, 1536), (1536, 2752)]
+    let ctx = Context { hidden: Vec.filled<f32>(4096, 0.0), image_mask: [false] }
+    for i in 0..7 {
+        let form = DeskForm {}
+        desk_size(mut form, i, 2048)
+        let j = desk_job(form, "A title", 55)?
+        let (w, h) = shapes[i]
+        assert j.width == w && j.height == h
+        let tokens = w * h / 256
+        let z = Latent { width: w / 16, height: h / 16, data: Vec.filled<f32>(tokens * 64, 0.0) }
+        let layout = dit_layout(ctx, [], z)?
+        assert layout.total == tokens + 1 && layout.prefix == 1
+        let grid = schedule(j, tokens)?
+        assert grid[0] == 1.0 && grid[8] == 0.0
+    }
+}
+
+test "a guided multi-prompt run duplicates editing constraints without touching source files" {
+    provide { std.sys.MemFs } {
+        let pixels = desk_black_mask(16, 16)
+        save_pixels("/subject.png", pixels)?
+        save_pixels("/mask.png", pixels)?
+        let refs = [DeskRef { image: DeskPhoto { path: "/subject.png", width: 16, height: 16 }, mask: DeskPhoto { path: "/mask.png", width: 16, height: 16 } }]
+        let job = desk_job(DeskForm { prompt_batch: true }, "Preserve the product\n---\nChange lighting", 12)?
+        desk_prepare_refs(mut job, refs)?
+        assert job.prompt.contains("Image 2 is a mask for image 1")
+        assert job.more_prompts[0].contains("Image 2 is a mask for image 1")
+        assert job.references[0] == "/subject.png" && job.references[1] != "/mask.png"
+        assert load_pixels("/subject.png")?.rgba == pixels.rgba
+    }
+}

@@ -31,13 +31,12 @@ priv fn vae_image_values(rgba: [u8]) -> Vec<f32> {
     x
 }
 
-priv fn vae_pixels(values: [f32]) -> Vec<u8> fails { Fault } {
-    let rgba = Vec.with_capacity<u8>(values.len())
-    for x in values {
+priv fn vae_store_pixels(mut rgba: [u8], values: [f32]) fails { Fault } {
+    for i in 0..values.len() {
+        let x = values[i]
         if !x.is_finite() { fail .Model("VAE produced a non-finite pixel") }
-        rgba.push(((x.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round_ties_even().to_u8())
+        rgba[i] = ((x.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round_ties_even().to_u8()
     }
-    rgba
 }
 
 priv fn vae_standardize(mut means: [f32], bias: [f32]) fails { Fault } {
@@ -152,10 +151,9 @@ priv fn vae_split_qkv(y: [f32], channels: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>)
 // a tiny dispatch. Each band is clipped to the real image, never reflected.
 priv const VAE_BAND_FLOATS: u64 = 83886080
 
-priv fn vae_step(height: u64, row_floats: u64, halo: u64) -> u64 {
-    let limit = VAE_BAND_FLOATS / row_floats
-    if height <= limit { return height }
+priv fn vae_step(extent: u64, limit: u64, halo: u64) -> u64 {
+    if extent <= limit { return extent }
     let core = std.num.max(1, limit.saturating_sub(halo * 2))
-    let count = (height + core - 1) / core
-    (height + count - 1) / count
+    let count = (extent + core - 1) / core
+    (extent + count - 1) / count
 }

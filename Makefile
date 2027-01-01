@@ -6,18 +6,27 @@ SDK_URL := https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgp
 SDK_SHA := 015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a
 NATIVE := BLOOD_CPU=native BLOOD_CC="$(CURDIR)/tools/wgpu-clang" bwrap --bind / / --dev-bind /dev /dev --proc /proc --ro-bind "$(SDK)/include" /usr/local/include --ro-bind "$(SDK)/lib" /usr/local/lib -- blood
 
-.PHONY: all run check test
-all: build/vellum
+.PHONY: all run check test install
+all: build/vellum build/vellum.desktop
 run: build/vellum
 	./build/vellum
 check: $(SDK)/.ready
 	$(NATIVE) check
 	$(NATIVE) lint
 test: $(SDK)/.ready
-	$(NATIVE) test --engine native --skip-tag model
+	$(NATIVE) test --engine native --skip-tag models
 
-build/vellum: $(wildcard *.blood) package.lock tools/wgpu-clang $(SDK)/.ready
+build/vellum: $(wildcard src/*.blood src/*/*.blood) package.blood package.lock tools/wgpu-clang $(SDK)/.ready
 	$(NATIVE) build --opt 3 -o $@
+
+build/vellum.desktop: assets/vellum.svg Makefile
+	mkdir -p build
+	printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Vellum' 'Comment=Local image generation and editing' 'Exec="$(CURDIR)/build/vellum"' 'Path=$(CURDIR)' 'Icon=$(CURDIR)/assets/vellum.svg' 'Terminal=false' 'Categories=Graphics;RasterGraphics;' 'StartupWMClass=vellum' > $@
+
+XDG_DATA_HOME ?= $(HOME)/.local/share
+install: all
+	desktop-file-validate build/vellum.desktop
+	install -Dm644 build/vellum.desktop "$(XDG_DATA_HOME)/applications/vellum.desktop"
 
 $(ARCHIVE):
 	mkdir -p build
