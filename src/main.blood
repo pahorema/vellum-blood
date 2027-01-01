@@ -21,7 +21,7 @@ priv fn cli(args: [str]) -> u8
         match args[0] {
             "--template" => say_line(std.json.encode_pretty(Job {}))?
             "--bench" => performance()?
-            "--help" | "-h" => say_line("Vellum · local image studio\n  vellum                    open desktop\n  vellum --template         print default render JSON\n  vellum --render FILE      render a request in the foreground\n  vellum --bench            measure native GPU kernels\n  vellum --inspect PATH     inspect a DiT file or directory")?
+            "--help" | "-h" => say_line("Vellum · local image studio\n  vellum                    open desktop\n  vellum --template         print default render JSON\n  vellum --render FILE      render a request in the foreground\n  vellum --bench            measure native GPU kernels\n  vellum --bench-dit PATH   measure one 2K block with a local transformer\n  vellum --inspect PATH     inspect a DiT file or directory")?
             _ => fail .Invalid("Unknown option. Run vellum --help")
         }
         return 0
@@ -40,6 +40,10 @@ priv fn cli(args: [str]) -> u8
                 store("$dir/request.json", request)?
                 say_line("Render details: $dir")?
                 return worker(dir)?
+            }
+            "--bench-dit" => {
+                profile_dit(args[1])?
+                return 0
             }
             "--inspect" => {
                 if args[1].ends_with(".header") {

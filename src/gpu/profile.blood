@@ -14,6 +14,50 @@ priv fn timing(label: str, mut samples: Vec<u64>, work: u64) needs { std.sys.Std
     say_line("$label: $us µs median · $rate GFLOP/s including staging and readback")?
 }
 
+// One full-size transformer block instead of a whole diffusion run. Keep
+// the prompt and spatial geometry fixed, including the ragged prefix tile.
+// Timing includes weight uploads, native kernels and queue waits, but not
+// shader compilation, creation of the synthetic input, or VAE processing.
+priv fn profile_dit(path: str) needs { Vk, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let w = Weights.open(path)?
+    defer Weights.close(move w)
+    let gpu = Gpu.open()?
+    defer Gpu.close(move gpu)
+    let prefix: u64 = 58
+    let ctx = Context { hidden: measure_data(prefix * DIT_WIDTH), image_mask: Vec.filled<bool>(prefix, false) }
+    let rng = Noise.new(42)
+    let target = Noise.draw(mut rng, 128, 128)
+    let layout = dit_layout(ctx, [], target)?
+    let x = dit_joint(mut gpu, w, ctx, [], target, layout, false)?
+    let pass = DitPass {
+        condition: dit_condition(mut gpu, w, 1.0, true)?
+        phases: dit_rotary(layout, false)
+        limits: dit_limits(layout, false)
+        heads: DIT_HEADS, prefix, active_prefix: prefix
+    }
+    let mem = open_banks(mut gpu, x, pass)?
+    let cache = PrefixCache {}
+    defer PrefixCache.close(move cache)
+    let file: Option<std.os.Fd> = .None
+    defer dit_close_spill(move file)
+    let times: Vec<u64> = []
+    let probe = Vec.filled<f32>(DIT_WIDTH, 0.0)
+    for i in 0..4 {
+        if i > 0 { vk_upload(mem.hidden, x) }
+        let start = std.perf.now_ns()
+        bank_block(mut gpu, w, mem, pass, 0, mut cache, file)?
+        bank_norm(mut gpu, mem, prefix, 3)?
+        let ns = std.perf.now_ns() - start
+        let _ = Vk.download(mut probe, mem.hidden.address + (mem.rows - 1) * 16384, 16384)
+        for v in probe { if !v.is_finite() { fail .Device("Non-finite transformer output") } }
+        if i != 0 { times.push(ns) }
+    }
+    times.sort()
+    let pairs = (mem.rows - prefix) * mem.rows + prefix * (prefix + 1) / 2
+    let ops = 26 * mem.rows * DIT_WIDTH * DIT_WIDTH + 4 * pairs * DIT_WIDTH
+    say_line("2K DiT block · ${mem.rows} tokens · ${times[1] / 1000} µs median (${times[0] / 1000}–${times[2] / 1000}) · ${ops / times[1]} effective GFLOP/s")?
+}
+
 priv fn performance() needs { Vk, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { Fault } {
     let gpu = Gpu.open()?
     defer Gpu.close(move gpu)
