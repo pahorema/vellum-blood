@@ -20,6 +20,8 @@
 
 ### Accuracy and coverage
 
+Release gates on this machine: `make check` passed with zero lint findings; `make install` built the native executable and validated the desktop entry. `make test` passed 73 tests and `blood test --engine native src/tokenizer/tokenizer_tests.blood --tag models` passed two additional checkpoint-based tests. The installed launcher was opened through GIO and the live Cancel control stopped a reference encode, returning to the editor.
+
 | Check | Result |
 | --- | --- |
 | Release directory audit | Each of the 24 published GGUF headers produced the same 297 logical parameter names as the official transformer index. The fused `gate_up` splits into gate then projection. Both 4096-element example rows in Turbo F16 matched the original BF16 data. |
@@ -39,6 +41,7 @@ Visual runs used Q4_K_M for both variants with shared official Turbo encoder and
 - On the M5 Pro, a 576×576 real VAE case went from 338 to 306 ms for encoding and 945 to 719 ms for decoding after packing norm and SiLU into the convolution inputs. The measured high-water process RSS fell from 2294 to 2180 MiB. The fused and unfused outputs matched.
 - `build/vellum --bench` measures upload, preprocessing, compute, fences and readback after one warm-up, then reports the median of five iterations. One release run measured 1227 µs for 512×2048×2048 GEMM, 1346 µs for 1024×8×128 attention and 1171 µs for 128²×144 3×3 convolution. Clocks, other GPU workloads and memory pressure materially affect these numbers.
 - The 704×448 eight-step two-reference run (384 reference level) took 29.47 s: 6.33 s prompt/vision conditioning, 0.48 s reference encoding, 4.68 s first step, about 2.47 s per later step, 0.65 s decoding and PNG. Cold-cache or memory-constrained runs can take substantially longer.
+- **2048×2048 Turbo Q4_K_M**, seed 42, saved eight sigmas and precomputed text embeddings: 386.56 s, including 11.25 s for decoding and writing the PNG. Denoising steps ranged from 45.05 to 50.80 s. Sampled during denoising: high-water RSS 7,144,160 KiB, process swap 0 KiB. This is not a measurement of cold text encoding or whole-run peak memory. The output was verified as a 2048×2048 RGBA PNG with a `[1, 16384, 64]` latent; the two requested words were legible.
 - Native BF16 matrix fragments are packed once per projection and accumulated in FP32. Attention keeps only small probability tiles; packed keys/values survive query strips. Long sequences group whole heads rather than splitting the softmax. CPU tasks prefetch one layer, and after conditioning the worker asks Linux to retire the encoder's file pages instead of swapping hot activations. It does not change global VM settings.
 - Each guidance branch has up to 2.5 GiB for BF16 prefix KV. Larger prefixes use unlinked temporary storage if at least 8 GiB would remain free; otherwise they are recomputed. File mappings and GPU allocations share memory with the desktop. Peak RSS is not total device usage.
 
